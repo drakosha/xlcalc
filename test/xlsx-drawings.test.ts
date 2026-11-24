@@ -1,10 +1,19 @@
 import { readFileSync } from 'node:fs'
+import JSZip from 'jszip'
 import { describe, expect, it } from 'vitest'
 import { createSession } from '../src/index.js'
 import { readXlsxCharts, resolveChartData } from '../src/xlsx-charts.js'
 import { layoutPrintPages, printSheetGeometry, projectPrintDrawings, readXlsxDrawings, readXlsxWithPrint, writeXlsxWithPrint } from '../src/xlsx-print.js'
 
 const kept = (name: string) => readFileSync(new URL('./excel/keep/open/' + name + '.xlsx', import.meta.url))
+
+async function withPart(name: string, path: string, edit: (xml: string) => string): Promise<Uint8Array> {
+  const zip = await JSZip.loadAsync(kept(name))
+  const part = zip.file(path)
+  if (!part) throw new Error(`Missing fixture part ${path}`)
+  zip.file(path, edit(await part.async('string')))
+  return zip.generateAsync({ type: 'uint8array' })
+}
 
 describe('XLSX drawings', () => {
   it('returns an Excel-saved picture, its anchor and lazily read image bytes', async () => {
@@ -80,6 +89,33 @@ describe('XLSX drawings', () => {
     const updated = resolveChartData(chart, session)
     expect(updated.groups[0].series[0].values?.points[0]).toEqual({ index: 0, value: 123 })
     expect(group.series[0].values?.points[0]).toEqual({ index: 0, value: 200 })
+  })
+
+  it('uses the Strict chart namespace even when another namespace shadows local names', async () => {
+    const data = await withPart('chart-values', 'xl/charts/chart1.xml', xml => xml
+      .replaceAll('http://schemas.openxmlformats.org/drawingml/2006/chart', 'http://purl.oclc.org/ooxml/drawingml/chart')
+      .replaceAll('xmlns:c=', 'xmlns:plot=')
+      .replaceAll('<c:', '<plot:').replaceAll('</c:', '</plot:')
+      .replace('<plot:cat>', '<foreign:cat xmlns:foreign="urn:foreign"><foreign:v>wrong</foreign:v></foreign:cat><plot:cat>'))
+    const { charts, issues } = await readXlsxCharts(data)
+    expect(issues).toEqual([])
+    expect(charts[0].groups[0].series[0].categories?.points[0]).toEqual({ index: 0, value: 'East' })
+  })
+
+  it('reads Strict picture geometry and relationships by namespace', async () => {
+    const data = await withPart('picture-values', 'xl/drawings/drawing1.xml', xml => xml
+      .replaceAll('http://schemas.openxmlformats.org/drawingml/2006/main', 'http://purl.oclc.org/ooxml/drawingml/main')
+      .replaceAll('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'http://purl.oclc.org/ooxml/officeDocument/relationships')
+      .replaceAll('xmlns:a=', 'xmlns:pic=')
+      .replaceAll('<a:', '<pic:').replaceAll('</a:', '</pic:')
+      .replace('r:embed="rId1"', 'foreign:embed="wrong" xmlns:foreign="urn:foreign" r:embed="rId1"')
+      .replace('<pic:stretch>', '<pic:srcRect l="12000" b="-3%"/><pic:stretch>')
+      .replace('<pic:xfrm>', '<pic:xfrm rot="5400000" flipH="1">'))
+    const { drawings, issues } = await readXlsxDrawings(data)
+    expect(issues).toEqual([])
+    expect(drawings[0]).toMatchObject({
+      kind: 'picture', rotation: 90, flipX: true, crop: { left: 0.12, top: 0, right: 0, bottom: -0.03 },
+    })
   })
 
   it('accepts a host resolver for a named source and retains its file cache when unresolved', async () => {

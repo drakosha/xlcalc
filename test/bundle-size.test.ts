@@ -29,10 +29,12 @@ describe('bundle size', () => {
     ]))
     expect(used.filter((file) => /\/xlsx\/keep\/book\./.test(file))).toEqual([])
     const kept = await minified('export * from ' + lib('xlsx-print-keep.js'))
+    expect(used.some(file => file.includes('node_modules/ooxml-core/dist/drawingml/'))).toBe(true)
     expect(kept.used.filter(isPrint)).toEqual(expect.arrayContaining([expect.stringMatching(/\/print\/keep\./)]))
     for (const entry of ['index.js', 'core.js', 'xlsx.js', 'xlsx-keep.js', 'xlsb.js']) {
       const { used: inputs } = await minified('export * from ' + lib(entry))
       expect(inputs.filter(isPrint), entry).toEqual([])
+      expect(inputs.filter(file => file.includes('node_modules/ooxml-core/')), entry).toEqual([])
     }
   }, 60_000)
 
@@ -42,10 +44,13 @@ describe('bundle size', () => {
     expect(charts.used.filter(isChart)).toEqual(expect.arrayContaining([
       expect.stringMatching(/\/charts\/read\./), expect.stringMatching(/\/charts\/values\./),
     ]))
+    const sharedChart = (file: string) => file.includes('node_modules/ooxml-core/dist/chartml/')
+    expect(charts.used.some(sharedChart)).toBe(true)
     expect(charts.used.filter((file) => /\/(?:engine|session|evaluate|compile)\.(?:ts|js)$/.test(file))).toEqual([])
     for (const entry of ['index.js', 'core.js', 'xlsx.js', 'xlsx-keep.js', 'xlsx-print.js', 'xlsx-print-keep.js', 'xlsb.js']) {
       const { used } = await minified('export * from ' + lib(entry))
       expect(used.filter(isChart), entry).toEqual([])
+      expect(used.filter(sharedChart), entry).toEqual([])
     }
   }, 60_000)
 

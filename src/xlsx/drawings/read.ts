@@ -1,30 +1,53 @@
+import { isChartReference, isDrawingNamespace, readPictureFill, readTransform, relationshipId, type DrawingPercentage } from 'ooxml-core/drawingml'
 import { formatAddress, MAX_COLS, MAX_ROWS } from '../../model.js'
-import { attrsOf, childrenOf, rootOf } from '../keep/xml.js'
 import type { ReadXlsxOptions } from '../types.js'
-import { attr, attributes, attrsAt, element, elements, flag } from '../xml/scan.js'
+import { attributes, element, elements, flag } from '../xml/scan.js'
 import { decodeXml } from '../xml/text.js'
 import { anchorOf, vmlAnchor, xmlNumber } from './anchors.js'
 import { drawingParts, openDrawingPackage, pictureTypes, type DrawingPart } from './package.js'
 import type { DrawingReadIssue, NoteDrawing, PictureDrawing, XlsxDrawing, XlsxDrawings } from './types.js'
+import { drawingXml, type DrawingXml, type DrawingXmlNode } from './xml.js'
+
+const drawingNamespace = 'http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing'
+const strictDrawingNamespace = 'http://purl.oclc.org/ooxml/drawingml/spreadsheetDrawing'
+
+function chartReference(xml: DrawingXml, frame: DrawingXmlNode): DrawingXmlNode | undefined {
+  const pending = [frame]
+  while (pending.length) {
+    const node = pending.pop()!
+    if (isChartReference(node)) return node
+    const children = xml.children(node)
+    for (let index = children.length - 1; index >= 0; index--) pending.push(children[index])
+  }
+}
+
+function cropFraction(side: DrawingPercentage | undefined): number {
+  if (!side) return 0
+  if (side.unit === 'percent') return (side.value ?? 0) / 100
+  return (xmlNumber(side.raw) ?? 0) / 100000
+}
 
 export function frames(part: DrawingPart, issues: DrawingReadIssue[], onlyCharts: boolean): (PictureDrawing | Extract<XlsxDrawing, { kind: 'chart' }>)[] {
   const { xml, sheet } = part
-  const root = rootOf(xml)
-  if (!root) return []
+  const access = drawingXml(xml)
+  if (!access) return []
+  const root = access.root
+  if (root.ns !== drawingNamespace && root.ns !== strictDrawingNamespace) return []
+  const hostNode = (node: DrawingXmlNode) => node.ns === root.ns
   const drawings: (PictureDrawing | Extract<XlsxDrawing, { kind: 'chart' }>)[] = []
   const report = (reason: DrawingReadIssue['reason']) => issues.push({ sheet: sheet.name, part: part.part, reason })
-  for (const [index, item] of childrenOf(xml, root).entries()) {
-    if (item.local === 'extLst') continue
+  for (const [index, item] of access.children(root).entries()) {
+    if (!hostNode(item) || item.local === 'extLst') continue
     if (!['twoCellAnchor', 'oneCellAnchor', 'absoluteAnchor'].includes(item.local)) {
       if (!onlyCharts) report('unsupportedDrawing')
       continue
     }
-    const children = childrenOf(xml, item)
+    const children = access.children(item).filter(hostNode)
     const object = children.find((node) => node.local === 'pic' || node.local === 'graphicFrame')
-    const content = object && xml.slice(object.open, object.end)
-    const kind = object?.local === 'pic' ? 'picture' : content && element(content, 'chart') ? 'chart' : undefined
+    const reference = object?.local === 'graphicFrame' ? chartReference(access, object) : undefined
+    const kind = object?.local === 'pic' ? 'picture' : reference ? 'chart' : undefined
     if (onlyCharts && kind !== 'chart') continue
-    if (!kind || !content) {
+    if (!kind || !object) {
       report('unsupportedDrawing')
       continue
     }
@@ -33,35 +56,45 @@ export function frames(part: DrawingPart, issues: DrawingReadIssue[], onlyCharts
       report('invalidAnchor')
       continue
     }
-    const info = attrsAt(content, 'cNvPr')
+    const properties = access.children(object).filter(hostNode)
+    const nonVisual = properties.find(node => node.local === (kind === 'picture' ? 'nvPicPr' : 'nvGraphicFramePr'))
+    const info = nonVisual && access.children(nonVisual).find(node => hostNode(node) && node.local === 'cNvPr')
+    const { name, descr, hidden } = info?.attributes ?? {}
     const client = children.find((node) => node.local === 'clientData')
     const frame = {
       id: sheet.part + '#' + part.part + '#' + index, sheet: sheet.name, sheetKind: sheet.kind, anchor,
-      ...(info.name === undefined ? {} : { name: decodeXml(info.name) }),
-      hidden: flag(info.hidden), printable: !client || flag(attrsOf(xml, client).fPrintsWithSheet, true),
+      ...(name === undefined ? {} : { name: decodeXml(name) }),
+      hidden: flag(hidden), printable: !client || flag(client.attributes.fPrintsWithSheet, true),
     }
-    const image = kind === 'picture' ? attrsAt(content, 'blip') : undefined
-    const id = image ? attr(image, 'embed') ?? attr(image, 'link') : attr(attrsAt(content, 'chart'), 'id')
-    const rel = part.rels.find((link) => link.id === id && link.kind === (image ? 'image' : 'chart'))
+    const fill = kind === 'picture' ? properties.find(node => node.local === 'blipFill') : undefined
+    const picture = fill && readPictureFill(access, fill)
+    const blip = picture && picture.blips[0]
+    const id = reference ? relationshipId(access, reference, 'id') : blip ? blip.embed ?? blip.link : undefined
+    const rel = part.rels.find((link) => link.id === id && link.kind === (kind === 'picture' ? 'image' : 'chart'))
     if (!rel || rel.external) {
-      report(rel?.external && image ? 'externalImage' : 'missingPart')
+      report(rel?.external && kind === 'picture' ? 'externalImage' : 'missingPart')
       continue
     }
-    if (!image) {
+    if (kind === 'chart') {
       drawings.push({ ...frame, kind: 'chart', part: rel.target })
       continue
     }
-    const transform = attrsAt(content, 'xfrm')
-    const rotation = xmlNumber(transform.rot)
-    const crop = attrsAt(content, 'srcRect')
-    const fraction = (name: string) => (xmlNumber(crop[name]) ?? 0) / 100000
+    const shape = properties.find(node => node.local === 'spPr')
+    const xfrm = shape && access.children(shape).find(node => node.local === 'xfrm' && isDrawingNamespace(node.ns))
+    const transform = xfrm && readTransform(access, xfrm)
+    const rotation = xmlNumber(transform?.rotation)
+    const crop = picture?.rectangles[0]
+    const hasCrop = crop && (crop.left || crop.top || crop.right || crop.bottom)
     drawings.push({
       ...frame, kind: 'picture', part: rel.target,
-      ...(info.descr === undefined ? {} : { alt: decodeXml(info.descr) }),
+      ...(descr === undefined ? {} : { alt: decodeXml(descr) }),
       ...(rotation ? { rotation: rotation / 60000 } : {}),
-      ...(flag(transform.flipH) ? { flipX: true } : {}),
-      ...(flag(transform.flipV) ? { flipY: true } : {}),
-      ...(Object.keys(crop).length ? { crop: { left: fraction('l'), top: fraction('t'), right: fraction('r'), bottom: fraction('b') } } : {}),
+      ...(flag(transform?.flipHorizontal) ? { flipX: true } : {}),
+      ...(flag(transform?.flipVertical) ? { flipY: true } : {}),
+      ...(hasCrop ? { crop: {
+        left: cropFraction(crop.left), top: cropFraction(crop.top),
+        right: cropFraction(crop.right), bottom: cropFraction(crop.bottom),
+      } } : {}),
     })
   }
   return drawings
