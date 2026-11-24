@@ -82,6 +82,10 @@
       "types": "./dist/xlsx-charts.d.ts",
       "default": "./dist/xlsx-charts.js"
     },
+    "./xlsx/drawingml": {
+      "types": "./dist/xlsx-drawingml.d.ts",
+      "default": "./dist/xlsx-drawingml.js"
+    },
     "./xlsx/print": {
       "types": "./dist/xlsx-print.d.ts",
       "default": "./dist/xlsx-print.js"

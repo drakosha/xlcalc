@@ -1,9 +1,7 @@
 /** ChartML types, axes, styles, and data references with their saved caches. */
-import { isChartNamespace, readClassicChart } from 'ooxml-core/chartml'
-import type { ChartAxis as ParsedAxis, ChartData, ChartGroup as ParsedGroup, ChartPoint as ParsedPoint, ChartSeries as ParsedSeries, ChartText } from 'ooxml-core/chartml'
+import { classicPlotSources, isChartNamespace, readClassicChart, type PlotDataRole } from 'ooxml-core/chartml'
+import type { ChartAxis as ParsedAxis, ChartGroupKind, ChartGroup as ParsedGroup, ChartSeries as ParsedSeries, ChartText } from 'ooxml-core/chartml'
 import { isDrawingNamespace, readSolidFill, rgbHex } from 'ooxml-core/drawingml'
-import type { CellValue } from '../../contract.js'
-import { ERROR_CODE } from '../../syntax/errors.js'
 import { xmlNumber } from '../drawings/anchors.js'
 import { drawingParts, drawingTheme, openDrawingPackage } from '../drawings/package.js'
 import { frames } from '../drawings/read.js'
@@ -11,56 +9,24 @@ import type { ChartDrawing, DrawingReadIssue } from '../drawings/types.js'
 import { drawingXml, type DrawingXml, type DrawingXmlNode } from '../drawings/xml.js'
 import { palette } from '../styles/color.js'
 import type { ReadXlsxOptions } from '../types.js'
-import { flag, ownEntry } from '../xml/scan.js'
-import type { ChartAxis, ChartGroup, ChartPoint, ChartSeries, ChartSource, ChartStyle, XlsxChart, XlsxCharts } from './types.js'
+import { flag } from '../xml/scan.js'
+import { projectExtendedChart } from './extended.js'
+import { projectPlotSource, type Located } from './saved-data.js'
+import type { ChartAxis, ChartGroup, ChartSeries, ChartSource, ChartStyle, ClassicChartFamily, XlsxChart, XlsxCharts } from './types.js'
 
-const GROUP: Readonly<Record<string, ChartGroup['type']>> = {
-  barChart: 'bar', lineChart: 'line', areaChart: 'area', pieChart: 'pie', doughnutChart: 'doughnut', scatterChart: 'scatter',
+const GROUP: Readonly<Record<ChartGroupKind, ClassicChartFamily>> = {
+  areaChart: 'area', area3DChart: 'area3D', barChart: 'bar', bar3DChart: 'bar3D',
+  bubbleChart: 'bubble', doughnutChart: 'doughnut', lineChart: 'line', line3DChart: 'line3D',
+  ofPieChart: 'ofPie', pieChart: 'pie', pie3DChart: 'pie3D', radarChart: 'radar', scatterChart: 'scatter',
+  stockChart: 'stock', surfaceChart: 'surface', surface3DChart: 'surface3D',
 }
+
 const AXIS: Readonly<Record<string, ChartAxis['kind']>> = {
   catAx: 'category', dateAx: 'date', valAx: 'value', serAx: 'series',
 }
 
-interface Located {
-  readonly xml: DrawingXmlNode
-}
-
-const whole = (value: number | undefined) => value !== undefined && Number.isSafeInteger(value) && value >= 0 ? value : undefined
-
-function points(points: readonly ParsedPoint<Located>[], numeric: boolean): ChartPoint[] {
-  const byIndex = new Map<number, CellValue>()
-  for (const point of points) {
-    const index = point.index ?? whole(xmlNumber(point.xml.attributes.idx))
-    if (index === undefined || point.value === undefined) continue
-    const error = numeric ? ownEntry(ERROR_CODE, point.value) : undefined
-    const value = numeric ? point.number ?? xmlNumber(point.value) ?? null : point.value
-    byIndex.set(index, error ? { error } : value)
-  }
-  return [...byIndex].sort(([a], [b]) => a - b).map(([index, value]) => ({ index, value }))
-}
-
-function chartSource(data: ChartData<Located> | undefined, numeric = false, rich?: string): ChartSource | undefined {
-  const formula = data?.sources.find(source => source.formula !== undefined)?.formula?.trim()
-  const reference = formula ? { reference: formula } : {}
-  const caches = data?.sources.flatMap(source => source.caches) ?? []
-  const cache = caches.find(cache => cache.kind === 'number') ?? caches.find(cache => cache.kind === 'string') ?? caches[0]
-  if (cache) {
-    const levels = cache.levels.map(level => points(level.points, false))
-    const cached = levels[0] ?? points(cache.points, cache.kind === 'number')
-    const greatest = levels.reduce((max, level) => Math.max(max, level.at(-1)?.index ?? -1), cached.at(-1)?.index ?? -1)
-    const count = Math.max(cache.count ?? 0, greatest + 1)
-    const format = cache.formatCode
-    return { ...reference, count, points: cached, ...(format ? { format } : {}), ...(levels.length ? { levels } : {}) }
-  }
-  const value = data?.text ?? (rich || undefined)
-  if (value !== undefined) {
-    return { ...reference, count: 1, points: [{ index: 0, value: numeric ? xmlNumber(value) ?? null : value }] }
-  }
-  if (formula) return { reference: formula, count: 0, points: [] }
-}
-
 function titleSource(title: ChartText<Located> | undefined): ChartSource | undefined {
-  return title && chartSource(title.data[0], false, title.paragraphs.join(''))
+  if (title) return projectPlotSource(classicPlotSources(title.data), 'name', title.paragraphs.join(''))
 }
 
 const THEME_COLORS = ['lt1', 'dk1', 'lt2', 'dk2', 'accent1', 'accent2', 'accent3', 'accent4', 'accent5', 'accent6', 'hlink', 'folHlink']
@@ -103,7 +69,10 @@ function chart(source: string, frame: ChartDrawing, theme: string[], issues: Dra
   const chartChildren = (node: DrawingXmlNode) => xml.children(node).filter(child => isChartNamespace(child.ns))
   const childOf = (node: DrawingXmlNode, name: string) => chartChildren(node).find(child => child.local === name)
   const val = (node: DrawingXmlNode, name: string) => childOf(node, name)?.attributes.val
-  const parsed = readClassicChart(xml.root, { xml, locate: node => ({ xml: node }), richText: node => richText(xml, node) })
+  const context = { xml, locate: (node: DrawingXmlNode) => ({ xml: node }), richText: (node: DrawingXmlNode) => richText(xml, node) }
+  const extended = projectExtendedChart(frame, context, node => style(xml, node, theme))
+  if (extended) return extended
+  const parsed = readClassicChart(xml.root, context)
   const model = parsed?.charts[0]
   const plot = model?.plotAreas[0]
   if (!model || !plot) {
@@ -112,14 +81,21 @@ function chart(source: string, frame: ChartDrawing, theme: string[], issues: Dra
   }
 
   const projectSeries = (item: ParsedSeries<Located>): ChartSeries => {
-    const data = (role: ChartData<Located>['role']) => item.data.find(entry => entry.role === role)
+    const inputs = classicPlotSources(item.data)
+    const data = (role: PlotDataRole) => projectPlotSource(inputs, role)
     const marker = childOf(item.xml, 'marker')
+    const size = data('size')
+    const errorPlus = data('errorPlus')
+    const errorMinus = data('errorMinus')
     return {
-      name: chartSource(data('tx')),
-      categories: chartSource(data('cat')),
-      values: chartSource(data('val'), true),
-      x: chartSource(data('xVal'), true),
-      y: chartSource(data('yVal'), true),
+      name: data('name'),
+      categories: data('categories'),
+      values: data('values'),
+      x: data('x'),
+      y: data('y'),
+      ...(size && { size }),
+      ...(errorPlus && { errorPlus }),
+      ...(errorMinus && { errorMinus }),
       style: style(xml, childOf(item.xml, 'spPr'), theme),
       ...(marker && marker.end !== marker.open ? { marker: { symbol: val(marker, 'symbol'), size: xmlNumber(val(marker, 'size')) } } : {}),
     }
@@ -127,10 +103,14 @@ function chart(source: string, frame: ChartDrawing, theme: string[], issues: Dra
   const projectGroup = (item: ParsedGroup<Located>, type: ChartGroup['type']): ChartGroup => {
     const ordered = item.series.map((series, index) => ({ series, order: series.order ?? xmlNumber(val(series.xml, 'order')) ?? index }))
     ordered.sort((a, b) => a.order - b.order)
+    const radarStyle = val(item.xml, 'radarStyle')
+    const ofPieType = val(item.xml, 'ofPieType')
     return {
       type, axes: chartChildren(item.xml).flatMap(node => node.local === 'axId' && node.attributes.val ? [node.attributes.val] : []),
       series: ordered.map(entry => projectSeries(entry.series)),
       direction: item.direction, grouping: item.grouping, scatterStyle: val(item.xml, 'scatterStyle'),
+      ...(radarStyle !== undefined && { radarStyle }),
+      ...(ofPieType !== undefined && { ofPieType }),
       gapWidth: xmlNumber(val(item.xml, 'gapWidth')), holeSize: xmlNumber(val(item.xml, 'holeSize')),
     }
   }
@@ -147,12 +127,9 @@ function chart(source: string, frame: ChartDrawing, theme: string[], issues: Dra
     }
   }
 
-  const groups = plot.groups.flatMap(item => {
-    const type = ownEntry(GROUP, item.kind)
-    return type ? [projectGroup(item, type)] : []
-  })
+  const groups = plot.groups.map(item => projectGroup(item, GROUP[item.kind]))
   for (const node of chartChildren(plot.xml)) {
-    if (node.local.endsWith('Chart') && !ownEntry(GROUP, node.local)) report()
+    if (node.local.endsWith('Chart') && !Object.hasOwn(GROUP, node.local)) report()
   }
   if (!groups.length) {
     if (!issues.some(issue => issue.part === frame.part && issue.reason === 'unsupportedChart')) report()
@@ -175,7 +152,7 @@ function chart(source: string, frame: ChartDrawing, theme: string[], issues: Dra
 }
 
 /**
- * Reads a file's charts: groups, series, axes, cached points and basic fills and lines, matched to the frames of
+ * Reads classic ChartML and ChartEx charts with groups, series, axes, cached points and basic fills and lines, matched to the frames of
  * `readXlsxDrawings` by `frame.id`.
  */
 export async function readXlsxCharts(data: Uint8Array | ArrayBuffer, opts?: ReadXlsxOptions): Promise<XlsxCharts> {

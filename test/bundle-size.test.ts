@@ -54,6 +54,15 @@ describe('bundle size', () => {
     }
   }, 60_000)
 
+  it('loads the authoritative markup tables through the drawingml entry only', async () => {
+    const hasSchema = (inputs: string[]) => inputs.some(file => file.includes('node_modules/ooxml-core/dist/markup/schema-data.'))
+    expect(hasSchema((await minified('export * from ' + lib('xlsx-drawingml.js'))).used)).toBe(true)
+    for (const entry of ['xlsx-charts.js', 'xlsx-print.js', 'xlsx-print-keep.js']) {
+      const { used } = await minified('export * from ' + lib(entry))
+      expect(hasSchema(used), entry).toBe(false)
+    }
+  }, 60_000)
+
   it('XLSB has its own budget and its converters stay outside the other entry points', async () => {
     const xlsb = await minified(`export * from ${lib('xlsb.js')}`)
     // 331,153 bytes of dist with sheet default widths in the shared reader; the room over it lets the xlsx reader grow by

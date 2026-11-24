@@ -1,0 +1,100 @@
+import { readFileSync } from 'node:fs'
+import JSZip from 'jszip'
+import { expect, it } from 'vitest'
+import { readXlsxCharts, resolveChartData } from '../src/xlsx-charts.js'
+import { readXlsxDrawingMarkup, type MarkupElement, type XlsxMarkupSource } from '../src/xlsx-drawingml.js'
+import { readXlsxDrawings } from '../src/xlsx-print.js'
+
+const CHART_PART = 'xl/charts/chart1.xml'
+const DRAWING_PART = 'xl/drawings/drawing1.xml'
+const DRAWING_RELS = 'xl/drawings/_rels/drawing1.xml.rels'
+const CHART = 'http://schemas.openxmlformats.org/drawingml/2006/chart'
+const CHART_EX = 'http://schemas.microsoft.com/office/drawing/2014/chartex'
+const REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+const MC = 'http://schemas.openxmlformats.org/markup-compatibility/2006'
+
+async function chartFile(chart: string, extended?: string): Promise<Uint8Array> {
+  const data = readFileSync(new URL('./excel/keep/open/chart-values.xlsx', import.meta.url))
+  const zip = await JSZip.loadAsync(data)
+  zip.file(CHART_PART, chart)
+  if (extended !== undefined) {
+    const drawing = await zip.file(DRAWING_PART)!.async('string')
+    const relationships = await zip.file(DRAWING_RELS)!.async('string')
+    zip.file(DRAWING_PART, drawing.replace(/(<c:chart [^>]*\/>)/,
+      `<mc:AlternateContent xmlns:mc="${MC}" xmlns:cx="${CHART_EX}" xmlns:r="${REL}">` +
+      '<mc:Choice Requires="cx"><cx:chart r:id="chartEx"/></mc:Choice><mc:Fallback>$1</mc:Fallback></mc:AlternateContent>'))
+    zip.file(DRAWING_RELS, relationships.replace('</Relationships>',
+      '<Relationship Id="chartEx" Type="http://schemas.microsoft.com/office/2014/relationships/chartEx" Target="../charts/chartEx1.xml"/></Relationships>'))
+    zip.file('xl/charts/chartEx1.xml', extended)
+  }
+  return zip.generateAsync({ type: 'uint8array' })
+}
+
+it('projects every classic chart family and resolves bubble size against the workbook', async () => {
+  const chartGroups = [
+    'area', 'area3D', 'bar', 'bar3D', 'bubble', 'doughnut', 'line', 'line3D', 'ofPie', 'pie', 'pie3D',
+    'radar', 'scatter', 'stock', 'surface', 'surface3D',
+  ]
+  const bubble = '<c:bubbleSize><c:numRef><c:f>Data!$B$2</c:f><c:numCache><c:ptCount val="1"/>' +
+    '<c:pt idx="0"><c:v>200</c:v></c:pt></c:numCache></c:numRef></c:bubbleSize>'
+  const groups = chartGroups.map(kind => `<c:${kind}Chart><c:ser><c:idx val="0"/><c:order val="0"/>` +
+    (kind === 'bubble' ? bubble : '') + `</c:ser></c:${kind}Chart>`).join('')
+  const data = await chartFile(`<c:chartSpace xmlns:c="${CHART}"><c:chart><c:plotArea>${groups}</c:plotArea></c:chart></c:chartSpace>`)
+  const { charts: [chart], issues } = await readXlsxCharts(data)
+  expect(issues).toEqual([])
+  expect(chart.groups.map(group => group.type)).toEqual(chartGroups)
+  const saved = chart.groups[4].series[0]
+  expect(saved.size?.points).toEqual([{ index: 0, value: 200 }])
+  const live = resolveChartData(chart, { getValues: () => [[123]] })
+  expect(live.groups[4].series[0].size?.points).toEqual([{ index: 0, value: 123 }])
+  expect(saved.size?.points[0].value).toBe(200)
+})
+
+it('selects a ChartEx frame over its classic fallback and joins series to dimensions and axes', async () => {
+  const classic = `<c:chartSpace xmlns:c="${CHART}"><c:chart><c:plotArea><c:barChart/></c:plotArea></c:chart></c:chartSpace>`
+  const extended = `<cx:chartSpace xmlns:cx="${CHART_EX}"><cx:chartData><cx:data id="2">` +
+    '<cx:strDim type="cat"><cx:lvl ptCount="4"><cx:pt idx="1">North</cx:pt></cx:lvl></cx:strDim>' +
+    '<cx:numDim type="val"><cx:f>Data!$B$2</cx:f><cx:lvl ptCount="4" formatCode="0.00"><cx:pt idx="1">-3E2</cx:pt></cx:lvl></cx:numDim>' +
+    '</cx:data></cx:chartData><cx:chart><cx:plotArea><cx:plotAreaRegion><cx:series layoutId="waterfall">' +
+    '<cx:dataId val="2"/><cx:axisId>6</cx:axisId></cx:series></cx:plotAreaRegion>' +
+    '<cx:axis id="6"><cx:valScaling min="-400" max="3"/></cx:axis></cx:plotArea></cx:chart></cx:chartSpace>'
+  const data = await chartFile(classic, extended)
+  const [{ charts: [chart], issues }, { drawings }] = await Promise.all([readXlsxCharts(data), readXlsxDrawings(data)])
+  expect(issues).toEqual([])
+  expect(chart.frame).toMatchObject({ id: drawings[0].id, part: 'xl/charts/chartEx1.xml' })
+  expect(chart.groups).toMatchObject([{ type: 'waterfall', axes: ['6'], series: [{
+    categories: { points: [{ index: 1, value: 'North' }], count: 4 },
+    values: { reference: 'Data!$B$2', points: [{ index: 1, value: -300 }], count: 4, format: '0.00' },
+  }] }])
+  expect(chart.axes).toMatchObject([{ kind: 'value', id: '6', min: -400, max: 3 }])
+  const live = resolveChartData(chart, { getValues: () => [[123]] })
+  expect(live.groups[0].series[0].values?.points).toEqual([{ index: 0, value: 123 }])
+})
+
+function find(node: MarkupElement<XlsxMarkupSource>, local: string): MarkupElement<XlsxMarkupSource> {
+  const child = node.content.find(item => typeof item !== 'string' && item.local === local)
+  if (!child || typeof child === 'string') throw new Error(`Missing ${local}`)
+  return child
+}
+
+it('exposes schema declarations for linked chart parts and DrawingML shapes ignored by the print projection', async () => {
+  const chart = `<c:chartSpace xmlns:c="${CHART}"><c:chart><c:plotArea><c:layout><c:manualLayout>` +
+    '<c:w val="0.75"/></c:manualLayout></c:layout><c:barChart/></c:plotArea></c:chart></c:chartSpace>'
+  const zip = await JSZip.loadAsync(await chartFile(chart))
+  const drawing = await zip.file(DRAWING_PART)!.async('string')
+  const shape = '<xdr:absoluteAnchor><xdr:pos x="3" y="4"/><xdr:ext cx="5" cy="6"/>' +
+    '<xdr:sp><xdr:spPr><a:gradFill><a:gsLst><a:gs pos="100000"><a:srgbClr val="112233"/></a:gs></a:gsLst>' +
+    '</a:gradFill></xdr:spPr></xdr:sp><xdr:clientData/></xdr:absoluteAnchor>'
+  zip.file(DRAWING_PART, drawing.replace('</xdr:wsDr>', shape + '</xdr:wsDr>'))
+  const { parts, issues } = await readXlsxDrawingMarkup(await zip.generateAsync({ type: 'uint8array' }))
+  expect(issues).toEqual([])
+  const drawingPart = parts.find(part => part.name === DRAWING_PART)!
+  const gradient = find(find(find(find(drawingPart.root, 'absoluteAnchor'), 'sp'), 'spPr'), 'gradFill')
+  expect(gradient.schemaType?.local).toBe('CT_GradientFillProperties')
+  expect(drawingPart.relationships).toContainEqual(expect.objectContaining({ kind: 'chart', target: CHART_PART }))
+  const chartPart = parts.find(part => part.name === CHART_PART)!
+  const plot = find(find(chartPart.root, 'chart'), 'plotArea')
+  const width = find(find(find(plot, 'layout'), 'manualLayout'), 'w')
+  expect(width.attributes[0]).toMatchObject({ local: 'val', value: 0.75 })
+  expect(chartPart.text.slice(width.source.start, width.source.end)).toBe('<c:w val="0.75"/>')
+})

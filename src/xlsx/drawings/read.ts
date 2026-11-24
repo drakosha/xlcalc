@@ -4,19 +4,38 @@ import type { ReadXlsxOptions } from '../types.js'
 import { attributes, element, elements, flag } from '../xml/scan.js'
 import { decodeXml } from '../xml/text.js'
 import { anchorOf, vmlAnchor, xmlNumber } from './anchors.js'
-import { drawingParts, openDrawingPackage, pictureTypes, type DrawingPart } from './package.js'
+import { drawingParts, openDrawingPackage, packageContentTypes, type DrawingPart } from './package.js'
 import type { DrawingReadIssue, NoteDrawing, PictureDrawing, XlsxDrawing, XlsxDrawings } from './types.js'
 import { drawingXml, type DrawingXml, type DrawingXmlNode } from './xml.js'
 
 const drawingNamespace = 'http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing'
 const strictDrawingNamespace = 'http://purl.oclc.org/ooxml/drawingml/spreadsheetDrawing'
 
+const compatibilityNamespace = 'http://schemas.openxmlformats.org/markup-compatibility/2006'
+const chartExNamespace = 'http://schemas.microsoft.com/office/drawing/2014/chartex'
+
+function drawingChildren(xml: DrawingXml, node: DrawingXmlNode): readonly DrawingXmlNode[] {
+  return xml.children(node).flatMap(child => {
+    if (child.ns !== compatibilityNamespace || child.local !== 'AlternateContent') return [child]
+    const branches = xml.children(child).filter(branch => branch.ns === compatibilityNamespace)
+    const branch = branches.find(branch => {
+      if (branch.local !== 'Choice') return false
+      const requires = branch.attributes.Requires?.trim()
+      return requires && requires.split(/\s+/).every(prefix => {
+        const ns = branch.namespaces.get(prefix)
+        return ns === chartExNamespace || (ns !== undefined && isDrawingNamespace(ns))
+      })
+    }) ?? branches.find(branch => branch.local === 'Fallback')
+    return branch ? drawingChildren(xml, branch) : []
+  })
+}
+
 function chartReference(xml: DrawingXml, frame: DrawingXmlNode): DrawingXmlNode | undefined {
   const pending = [frame]
   while (pending.length) {
     const node = pending.pop()!
     if (isChartReference(node)) return node
-    const children = xml.children(node)
+    const children = drawingChildren(xml, node)
     for (let index = children.length - 1; index >= 0; index--) pending.push(children[index])
   }
 }
@@ -42,7 +61,7 @@ export function frames(part: DrawingPart, issues: DrawingReadIssue[], onlyCharts
       if (!onlyCharts) report('unsupportedDrawing')
       continue
     }
-    const children = access.children(item).filter(hostNode)
+    const children = drawingChildren(access, item).filter(hostNode)
     const object = children.find((node) => node.local === 'pic' || node.local === 'graphicFrame')
     const reference = object?.local === 'graphicFrame' ? chartReference(access, object) : undefined
     const kind = object?.local === 'pic' ? 'picture' : reference ? 'chart' : undefined
@@ -70,7 +89,8 @@ export function frames(part: DrawingPart, issues: DrawingReadIssue[], onlyCharts
     const picture = fill && readPictureFill(access, fill)
     const blip = picture && picture.blips[0]
     const id = reference ? relationshipId(access, reference, 'id') : blip ? blip.embed ?? blip.link : undefined
-    const rel = part.rels.find((link) => link.id === id && link.kind === (kind === 'picture' ? 'image' : 'chart'))
+    const relationshipKind = kind === 'picture' ? 'image' : reference?.ns === chartExNamespace ? 'chartEx' : 'chart'
+    const rel = part.rels.find((link) => link.id === id && link.kind === relationshipKind)
     if (!rel || rel.external) {
       report(rel?.external && kind === 'picture' ? 'externalImage' : 'missingPart')
       continue
@@ -140,7 +160,7 @@ export async function readXlsxDrawings(data: Uint8Array | ArrayBuffer, opts?: Re
   const drawings: XlsxDrawing[] = []
   const parts = new Set(pkg.archive.names.map((part) => part.toLowerCase()))
   const pictures = new Set<string>()
-  let contentType: Awaited<ReturnType<typeof pictureTypes>> | undefined
+  let contentType: Awaited<ReturnType<typeof packageContentTypes>> | undefined
   for await (const part of drawingParts(pkg, issues, true)) {
     if (part.kind === 'vmlDrawing') {
       for (const drawing of noteDrawings(part, issues)) drawings.push(drawing)
@@ -152,7 +172,7 @@ export async function readXlsxDrawings(data: Uint8Array | ArrayBuffer, opts?: Re
         continue
       }
       if (drawing.kind === 'picture') {
-        contentType ??= await pictureTypes(pkg.archive)
+        contentType ??= await packageContentTypes(pkg.archive)
         drawing.contentType = contentType(drawing.part)
         pictures.add(drawing.part.toLowerCase())
       }

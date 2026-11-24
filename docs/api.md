@@ -15,6 +15,7 @@ examples are the [README](../README.md) and the other files of `docs/`. This fil
 - [`xlcalc/xlsx/print`](#xlcalcxlsxprint)
 - [`xlcalc/xlsx/print/keep`](#xlcalcxlsxprintkeep)
 - [`xlcalc/xlsx/charts`](#xlcalcxlsxcharts)
+- [`xlcalc/xlsx/drawingml`](#xlcalcxlsxdrawingml)
 - [`xlcalc/xlsb`](#xlcalcxlsb)
 - [`xlcalc/csv`](#xlcalccsv)
 - [`xlcalc/worker`](#xlcalcworker)
@@ -1258,7 +1259,7 @@ Types: see [Types](#types).
 function readXlsxCharts(data: ArrayBuffer | Uint8Array<ArrayBufferLike>, opts?: ReadXlsxOptions): Promise<XlsxCharts>
 ```
 
-Reads a file's charts: groups, series, axes, cached points and basic fills and lines, matched to the frames of
+Reads classic ChartML and ChartEx charts with groups, series, axes, cached points and basic fills and lines, matched to the frames of
 [`readXlsxDrawings`](#xlcalcxlsxprint-readxlsxdrawings) by `frame.id`.
 
 ### <a id="xlcalcxlsxcharts-resolvechartdata"></a>`resolveChartData`
@@ -1268,6 +1269,18 @@ function resolveChartData(chart: XlsxChart, reader: ChartValueReader): XlsxChart
 ```
 
 Return fresh chart data using current workbook values wherever a source can be resolved.
+
+## xlcalc/xlsx/drawingml
+
+Types: see [Types](#types).
+
+### <a id="xlcalcxlsxdrawingml-readxlsxdrawingmarkup"></a>`readXlsxDrawingMarkup`
+
+```ts
+function readXlsxDrawingMarkup(data: ArrayBuffer | Uint8Array<ArrayBufferLike>, opts?: ReadXlsxOptions): Promise<XlsxDrawingMarkup>
+```
+
+Read the drawing, theme, chart and related XML parts reachable in the workbook package.
 
 ## xlcalc/xlsb
 
@@ -2587,18 +2600,30 @@ interface ChartDrawing extends DrawingFrame {
 }
 ```
 
+### `ChartExFamily`
+
+The series layouts declared by ChartEx, including an open category for extension layouts.
+
+```ts
+type ChartExFamily = 'boxWhisker' | 'clusteredColumn' | 'funnel' | 'paretoLine' |
+  'regionMap' | 'sunburst' | 'treemap' | 'waterfall' | 'extended'
+```
+
 ### `ChartGroup`
 
-A group of series of one chart type over a pair of axes.
+A group of series of one chart type, with the axes referenced by the file.
 
 ```ts
 interface ChartGroup {
-  type: 'bar' | 'line' | 'area' | 'pie' | 'doughnut' | 'scatter'
+  type: ClassicChartFamily | ChartExFamily
+  layout?: string
   axes: string[]
   series: ChartSeries[]
   direction?: string
   grouping?: string
   scatterStyle?: string
+  radarStyle?: string
+  ofPieType?: string
   gapWidth?: number
   holeSize?: number
 }
@@ -2626,6 +2651,12 @@ interface ChartSeries {
   values?: ChartSource
   x?: ChartSource
   y?: ChartSource
+  size?: ChartSource
+  color?: ChartSource
+  entityId?: ChartSource
+  errorPlus?: ChartSource
+  errorMinus?: ChartSource
+  hidden?: boolean
   style?: ChartStyle
   marker?: { symbol?: string; size?: number }
 }
@@ -2691,6 +2722,15 @@ type CheckCode =
   | 'unknown_sheet'
   | 'unknown_name'
   | 'unsupported'
+```
+
+### `ClassicChartFamily`
+
+The chart families declared by the classic ChartML plot area.
+
+```ts
+type ClassicChartFamily = 'area' | 'area3D' | 'bar' | 'bar3D' | 'bubble' | 'doughnut' |
+  'line' | 'line3D' | 'ofPie' | 'pie' | 'pie3D' | 'radar' | 'scatter' | 'stock' | 'surface' | 'surface3D'
 ```
 
 ### `ClearKind`
@@ -4517,6 +4557,52 @@ interface LookRange {
   style?: number
   numberFormat?: NumberFormat
 }
+```
+
+### `MarkupAttribute`
+
+A qualified attribute and its decoded value or schema default.
+
+```ts
+interface MarkupAttribute extends XmlName, MarkupScalar {
+    /** False for a default or fixed value supplied by the schema. */
+    readonly specified: boolean;
+}
+```
+
+### `MarkupElement`
+
+An XML declaration with typed lexical values where the vocabulary defines them.
+
+```ts
+interface MarkupElement<Location> extends XmlName {
+    readonly schemaType?: XmlName;
+    readonly source: Location;
+    readonly attributes: readonly MarkupAttribute[];
+    readonly text?: MarkupScalar;
+    /** Character data and child declarations in XML order, including extension markup. */
+    readonly content: readonly (MarkupElement<Location> | string)[];
+}
+```
+
+### `MarkupScalar`
+
+A textual XML value with the decoded value and its schema type, when available.
+
+```ts
+interface MarkupScalar {
+    readonly lexical: string;
+    readonly value: MarkupValue;
+    readonly schemaType?: XmlName;
+}
+```
+
+### `MarkupValue`
+
+A decoded scalar or list. Values outside JavaScript numeric precision retain their lexical spelling.
+
+```ts
+type MarkupValue = string | number | boolean | readonly MarkupValue[];
 ```
 
 ### `NameAt`
@@ -8272,11 +8358,12 @@ type XlsxCachedCell = Pick<CellResult, 'value' | 'spill' | 'spillOf'>
 
 ### `XlsxChart`
 
-A chart read from ChartML, joined to its frame from [`readXlsxDrawings`](#xlcalcxlsxprint-readxlsxdrawings) by `frame.id`.
+A chart read from ChartML or ChartEx, joined to its frame from [`readXlsxDrawings`](#xlcalcxlsxprint-readxlsxdrawings) by `frame.id`.
 
 ```ts
 interface XlsxChart {
   frame: ChartDrawing
+  format?: 'extended'
   title?: ChartSource
   legend?: { position?: string; overlay: boolean }
   groups: ChartGroup[]
@@ -8304,6 +8391,17 @@ A picture, note box or chart frame of a sheet.
 
 ```ts
 type XlsxDrawing = PictureDrawing | NoteDrawing | ChartDrawing
+```
+
+### `XlsxDrawingMarkup`
+
+The workbook’s drawing-related XML parts and issues loading their targets.
+
+```ts
+interface XlsxDrawingMarkup {
+  readonly parts: readonly XlsxMarkupPart[]
+  readonly issues: readonly DrawingReadIssue[]
+}
 ```
 
 ### `XlsxDrawings`
@@ -8452,6 +8550,44 @@ interface XlsxLimits {
    * records 280 times; a zip bomb's parts inflate a thousand times.
    */
   ratio?: number
+}
+```
+
+### `XlsxMarkupPart`
+
+One XML part, its source text, decoded root and package relationships.
+
+```ts
+interface XlsxMarkupPart {
+  readonly name: string
+  readonly text: string
+  readonly root: MarkupElement<XlsxMarkupSource>
+  readonly relationships: readonly XlsxMarkupRelationship[]
+}
+```
+
+### `XlsxMarkupRelationship`
+
+A relationship declared by the source part. Internal targets are package paths.
+
+```ts
+interface XlsxMarkupRelationship {
+  readonly id: string
+  readonly kind: string
+  readonly target: string
+  readonly external: boolean
+}
+```
+
+### `XlsxMarkupSource`
+
+Offsets in the UTF-16 text returned for the containing part.
+
+```ts
+interface XlsxMarkupSource {
+  readonly part: string
+  readonly start: number
+  readonly end: number
 }
 ```
 

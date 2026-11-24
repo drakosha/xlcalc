@@ -72,16 +72,23 @@ Pictures placed inside cells, header/footer pictures and general DrawingML shape
 ## Chart data
 
 `xlcalc/xlsx/charts` is a separate entry for hosts that display or print charts. A chart frame from
-`readXlsxDrawings` identifies the source part and anchor. `readXlsxCharts(bytes, options?)` reads the corresponding
-ChartML and returns frames with their groups, series, axes, cached points and basic fill and line styles. Match
-a chart to a drawing by `frame.id`. It reads bar and column, line, area, pie, doughnut and scatter groups, including
-combinations of these groups. Chart sheets are identified as `frame.sheetKind: 'chartsheet'`. The worksheet
-paginator lays out objects over worksheet grids.
+`readXlsxDrawings` identifies the source part and anchor. `readXlsxCharts(bytes, options?)` reads classic ChartML and ChartEx
+and returns groups, series, axes, cached points and basic styles. It reads all 16 classic chart families, including
+combined plots. In ChartEx it connects series to saved dimensions and axes, and uses the ChartEx relationship when
+the frame also carries a classic fallback. Match a chart to a drawing by `frame.id`. Chart sheets have
+`frame.sheetKind: 'chartsheet'`. The worksheet paginator lays out objects over worksheet grids.
 
 Pass a current session to `resolveChartData(chart, session)` to read ordinary worksheet ranges from that state.
 Pass a reader with `getValues` and `resolve(reference, sheet)` to supply results for other reference forms, such as
 defined names. Unresolved sources and hierarchical category levels keep the file's saved data. The component
 draws the chart using the model, including the axis IDs, sparse point indexes and visible-cells setting.
+
+## Drawing and chart XML
+
+Use `readXlsxDrawingMarkup(bytes, options?)` from `xlcalc/xlsx/drawingml` when you need the full declaration tree.
+It returns drawing parts and related chart, theme and style parts with their source text, relationships and typed
+values. Source offsets refer to the returned text. Element order and unknown extensions are retained. Use this
+model for geometry, effects, detailed label and axis options and other properties beyond the compact chart API.
 
 ## Print several sheets
 

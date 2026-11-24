@@ -16,6 +16,7 @@ import * as xlsb from '../src/xlsb.js'
 import * as xlsxPrint from '../src/xlsx-print.js'
 import * as xlsxPrintKeep from '../src/xlsx-print-keep.js'
 import * as xlsxCharts from '../src/xlsx-charts.js'
+import * as xlsxDrawingml from '../src/xlsx-drawingml.js'
 import * as csv from '../src/csv.js'
 import * as locales from '../src/locales.js'
 import * as worker from '../src/worker/index.js'
@@ -149,6 +150,7 @@ describe('the functions of the package take no options they do not', () => {
     }],
     ['xlcalc/xlsx/print/keep', xlsxPrintKeep, { openKeptWithPrint: 2, writeKeptWithPrint: 4 }],
     ['xlcalc/xlsx/charts', xlsxCharts, { readXlsxCharts: 2, resolveChartData: 2 }],
+    ['xlcalc/xlsx/drawingml', xlsxDrawingml, { readXlsxDrawingMarkup: 2 }],
     ['xlcalc/csv', csv, { readCsv: 2, writeCsv: 2 }],
     ['xlcalc/locales', locales, { loadLocale: 1 }],
     ['xlcalc/worker', worker, { createCalcPool: 1 }],
@@ -161,7 +163,7 @@ describe('the functions of the package take no options they do not', () => {
   ]
 
   /** The functions of the print and chart entries that read or write a file, and refuse by a rejected promise. */
-  const FILE_CALLS = new Set(['readXlsxWithPrint', 'writeXlsxWithPrint', 'readXlsxDrawings', 'openKeptWithPrint', 'writeKeptWithPrint', 'readXlsxCharts'])
+  const FILE_CALLS = new Set(['readXlsxWithPrint', 'writeXlsxWithPrint', 'readXlsxDrawings', 'openKeptWithPrint', 'writeKeptWithPrint', 'readXlsxCharts', 'readXlsxDrawingMarkup'])
 
   for (const [entry, mod, table] of FUNCTIONS)
     it(`${entry}: each function by its parameters, refusing an options object past them`, async () => {

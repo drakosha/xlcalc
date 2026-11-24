@@ -23,6 +23,7 @@ export const ENTRIES: readonly [string, string][] = [
   ['xlcalc/xlsx/print', 'src/xlsx-print.ts'],
   ['xlcalc/xlsx/print/keep', 'src/xlsx-print-keep.ts'],
   ['xlcalc/xlsx/charts', 'src/xlsx-charts.ts'],
+  ['xlcalc/xlsx/drawingml', 'src/xlsx-drawingml.ts'],
   ['xlcalc/xlsb', 'src/xlsb.ts'],
   ['xlcalc/csv', 'src/csv.ts'],
   ['xlcalc/worker', 'src/worker/index.ts'],

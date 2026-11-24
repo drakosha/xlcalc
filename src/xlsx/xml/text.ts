@@ -41,7 +41,7 @@ export function decodeEscapes(s: string): string {
 }
 
 /** Entities to characters outside CDATA sections, whose content is taken as written (an attribute value holds none: it holds no `<`). */
-function decodeData(s: string): string {
+export function decodeXmlText(s: string): string {
   if (!s.includes('<![CDATA[')) return decodeXml(s)
   let out = ''
   let at = 0
@@ -55,7 +55,7 @@ function decodeData(s: string): string {
 }
 
 /** Text of an XML element (`<t>`, `<v>`): entities and CDATA sections, then Excel's escapes. */
-export const readText = (s: string): string => decodeEscapes(decodeData(s))
+export const readText = (s: string): string => decodeEscapes(decodeXmlText(s))
 
 const hex4 = (c: number) => `_x${c.toString(16).toUpperCase().padStart(4, '0')}_`
 
