@@ -98,3 +98,33 @@ it('exposes schema declarations for linked chart parts and DrawingML shapes igno
   expect(width.attributes[0]).toMatchObject({ local: 'val', value: 0.75 })
   expect(chartPart.text.slice(width.source.start, width.source.end)).toBe('<c:w val="0.75"/>')
 })
+
+it('reads a dashboard-only ChartEx with saved data bindings and inline and linked artifacts', async () => {
+  const classic = `<c:chartSpace xmlns:c="${CHART}"><c:chart><c:plotArea><c:barChart/></c:plotArea></c:chart></c:chartSpace>`
+  const extended = `<cx:chartSpace xmlns:cx="${CHART_EX}" version="1.1"><cx:chartData><cx:data id="2">` +
+    '<cx:strDim type="cat"><cx:lvl ptCount="2"><cx:pt idx="0">North</cx:pt></cx:lvl></cx:strDim>' +
+    '<cx:numDim type="val"><cx:f>Data!$B$2</cx:f><cx:lvl ptCount="2"><cx:pt idx="1">200</cx:pt></cx:lvl></cx:numDim>' +
+    '</cx:data></cx:chartData><cx:dashboard entrypoint="report"><cx:bindings>' +
+    '<cx:binding name="amount" id="2" type="val"/></cx:bindings><cx:artifacts>' +
+    '<cx:artifact name="report" type="html">&lt;p&gt;Report _x0041_&lt;/p&gt;</cx:artifact>' +
+    '<cx:artifact name="appendix" type="html" source="rId7"/></cx:artifacts></cx:dashboard></cx:chartSpace>'
+
+  const data = await chartFile(classic, extended)
+  const [{ charts: [chart], issues }, { drawings }] = await Promise.all([readXlsxCharts(data), readXlsxDrawings(data)])
+  expect(issues).toEqual([])
+  expect(chart.frame.id).toBe(drawings[0].id)
+  expect(chart.groups).toEqual([])
+  expect(chart).toMatchObject({
+    dashboards: [{
+      entrypoint: 'report',
+      bindings: [{ name: 'amount', dataId: 2, dimensionType: 'val', data: { reference: 'Data!$B$2', points: [{ index: 1, value: 200 }] } }],
+      artifacts: [
+        { name: 'report', type: 'html', content: '<p>Report _x0041_</p>' },
+        { name: 'appendix', type: 'html', relationshipId: 'rId7', content: '' },
+      ],
+    }],
+  })
+  const resolved = resolveChartData(chart, { getValues: () => [[123]] })
+  expect(resolved.dashboards?.[0].bindings[0].data?.points).toEqual([{ index: 0, value: 123 }])
+  expect(chart.dashboards?.[0].bindings[0].data?.points).toEqual([{ index: 1, value: 200 }])
+})

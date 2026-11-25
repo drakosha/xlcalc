@@ -83,6 +83,9 @@ Pass a reader with `getValues` and `resolve(reference, sheet)` to supply results
 defined names. Unresolved sources and hierarchical category levels keep the file's saved data. The component
 draws the chart using the model, including the axis IDs, sparse point indexes and visible-cells setting.
 
+ChartEx dashboards expose their entrypoint, artifact declarations and data bindings through `chart.dashboards`.
+`resolveChartData` updates supported dashboard bindings from the workbook while preserving the saved chart.
+
 ## Drawing and chart XML
 
 Use `readXlsxDrawingMarkup(bytes, options?)` from `xlcalc/xlsx/drawingml` when you need the full declaration tree.

@@ -1,4 +1,4 @@
-import { extendedDatasets, extendedSeriesSources, readExtendedChart, type ChartContext, type ExtendedChartText, type PlotDataRole } from 'ooxml-core/chartml'
+import { extendedDashboards, extendedDatasets, extendedSeriesSources, readExtendedChart, type ChartContext, type ExtendedChartText, type PlotDataRole } from 'ooxml-core/chartml'
 import type { ChartDrawing } from '../drawings/types.js'
 import type { DrawingXml, DrawingXmlNode } from '../drawings/xml.js'
 import { flag, ownEntry } from '../xml/scan.js'
@@ -19,12 +19,20 @@ export function projectExtendedChart(
   frame: ChartDrawing, context: ChartContext<DrawingXmlNode, Located> & { xml: DrawingXml },
   readStyle: (node: DrawingXmlNode | undefined) => ChartStyle | undefined,
 ): XlsxChart | undefined {
-  const model = readExtendedChart(context.xml.root, context)
-  const chart = model?.charts[0]
-  if (!model || !chart) return
+  const model = readExtendedChart(context.xml.root, { ...context, literalText: context.xml.literalText })
+  if (!model) return
+  const chart = model.charts[0]
   const datasets = extendedDatasets(model.data)
+  const dashboards = extendedDashboards(model.dashboardModels ?? [], datasets).map(dashboard => ({
+    ...dashboard,
+    bindings: dashboard.bindings.map(({ data, ...binding }) => ({
+      ...binding,
+      ...(data && { data: projectPlotSource([data], data.role) }),
+    })),
+  }))
+  if (!chart && !dashboards.length) return
   const childOf = (node: DrawingXmlNode, local: string) => context.xml.children(node).find(child => child.ns === context.xml.root.ns && child.local === local)
-  const groups = chart.plotAreas.flatMap(plot => plot.regions.flatMap(region => region.series.map(item => {
+  const groups = chart?.plotAreas.flatMap(plot => plot.regions.flatMap(region => region.series.map(item => {
     const inputs = extendedSeriesSources(item, datasets)
     const series: ChartSeries = {}
     const roles = new Set<PlotDataRole>(inputs.map(input => input.role))
@@ -35,8 +43,8 @@ export function projectExtendedChart(
     const type = ownEntry(families, item.layout ?? '') ?? 'extended'
     const axes = item.axisIds.flatMap(id => id === undefined ? [] : [String(id)])
     return { type, layout: item.layout, axes, series: [series] }
-  })))
-  const axes = chart.plotAreas.flatMap(plot => plot.axes.flatMap(axis => {
+  }))) ?? []
+  const axes = chart?.plotAreas.flatMap(plot => plot.axes.flatMap(axis => {
     if (axis.id === undefined) return []
     const scale = axis.valueScales[0]
     return [{
@@ -44,11 +52,12 @@ export function projectExtendedChart(
       min: scale?.minimum, max: scale?.maximum, majorUnit: scale?.majorUnit,
       reversed: false, hidden: axis.hidden ?? false, majorGridlines: false,
     }]
-  }))
-  const legend = childOf(chart.xml, 'legend')
+  })) ?? []
+  const legend = chart && childOf(chart.xml, 'legend')
   const style = readStyle(childOf(context.xml.root, 'spPr'))
   return {
-    frame, format: 'extended', title: titleSource(chart.titles[0]), groups, axes, plotVisibleOnly: true,
+    frame, format: 'extended', title: titleSource(chart?.titles[0]), groups, axes, plotVisibleOnly: true,
+    ...(dashboards.length && { dashboards }),
     ...(legend && { legend: { position: legend.attributes.pos ?? 'r', overlay: flag(legend.attributes.overlay) } }),
     ...(style && { style }),
   }

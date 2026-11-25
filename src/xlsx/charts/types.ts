@@ -1,3 +1,4 @@
+import type { ChartDashboard } from 'ooxml-core/chartml'
 import type { CellValue } from '../../contract.js'
 import type { ChartDrawing, DrawingReadIssue } from '../drawings/types.js'
 
@@ -86,6 +87,8 @@ export interface ChartAxis {
 export interface XlsxChart {
   frame: ChartDrawing
   format?: 'extended'
+  /** ChartEx dashboard declarations with their saved workbook bindings. */
+  dashboards?: readonly ChartDashboard<ChartSource>[]
   title?: ChartSource
   legend?: { position?: string; overlay: boolean }
   groups: ChartGroup[]

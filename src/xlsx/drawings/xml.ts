@@ -1,7 +1,7 @@
 import type { XmlAccess } from 'ooxml-core/drawingml'
 import { attrsOf, childrenOf, rootOf, type Placed } from '../keep/xml.js'
 import { ownEntry } from '../xml/scan.js'
-import { decodeXml, readText } from '../xml/text.js'
+import { decodeXml, decodeXmlText, readText } from '../xml/text.js'
 
 export interface DrawingXmlNode extends Placed {
   readonly ns: string
@@ -11,6 +11,7 @@ export interface DrawingXmlNode extends Placed {
 
 export interface DrawingXml extends XmlAccess<DrawingXmlNode> {
   readonly root: DrawingXmlNode
+  literalText(node: DrawingXmlNode): string | undefined
 }
 
 const prefixOf = (name: string) => name.includes(':') ? name.slice(0, name.indexOf(':')) : ''
@@ -31,6 +32,8 @@ export function drawingXml(source: string): DrawingXml | undefined {
     const namespaces = declarations ?? inherited
     return { ...node, ns: namespaces.get(prefixOf(node.qname)) ?? '', attributes, namespaces }
   }
+  const body = (node: DrawingXmlNode) => node.open === node.end
+    ? undefined : source.slice(node.open, source.lastIndexOf('</', node.end - 1))
   return {
     root: bind(root, new Map()),
     children(node) {
@@ -53,8 +56,12 @@ export function drawingXml(source: string): DrawingXml | undefined {
       }
     },
     text(node) {
-      if (node.open === node.end) return
-      return readText(source.slice(node.open, source.lastIndexOf('</', node.end - 1)))
+      const value = body(node)
+      return value === undefined ? undefined : readText(value)
+    },
+    literalText(node) {
+      const value = body(node)
+      return value === undefined ? undefined : decodeXmlText(value)
     },
   }
 }

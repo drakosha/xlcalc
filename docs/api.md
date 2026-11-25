@@ -2589,6 +2589,44 @@ interface ChartAxis {
 }
 ```
 
+### `ChartDashboard`
+
+A ChartEx dashboard declaration and its named inputs and artifacts.
+
+```ts
+interface ChartDashboard<Data = never> {
+    readonly entrypoint?: string;
+    readonly bindings: readonly ChartDashboardBinding<Data>[];
+    readonly artifacts: readonly ChartDashboardArtifact[];
+}
+```
+
+### `ChartDashboardArtifact`
+
+A resource declared by a ChartEx dashboard. Inline content is stored as text.
+
+```ts
+interface ChartDashboardArtifact {
+    readonly name?: string;
+    readonly type?: string;
+    readonly relationshipId?: string;
+    readonly content: string;
+}
+```
+
+### `ChartDashboardBinding`
+
+A dashboard name bound to a dimension in a saved ChartEx dataset.
+
+```ts
+interface ChartDashboardBinding<Data> {
+    readonly name?: string;
+    readonly dataId?: number;
+    readonly dimensionType?: string;
+    readonly data?: Data;
+}
+```
+
 ### `ChartDrawing`
 
 A chart frame, its ChartML part read by [`readXlsxCharts`](#xlcalcxlsxcharts-readxlsxcharts).
@@ -8364,6 +8402,8 @@ A chart read from ChartML or ChartEx, joined to its frame from [`readXlsxDrawing
 interface XlsxChart {
   frame: ChartDrawing
   format?: 'extended'
+  /** ChartEx dashboard declarations with their saved workbook bindings. */
+  dashboards?: readonly ChartDashboard<ChartSource>[]
   title?: ChartSource
   legend?: { position?: string; overlay: boolean }
   groups: ChartGroup[]

@@ -39,8 +39,12 @@ export function resolveChartData(chart: XlsxChart, reader: ChartValueReader): Xl
     }
     return result
   }
+  const dashboards = chart.dashboards?.map(dashboard => ({
+    ...dashboard,
+    bindings: dashboard.bindings.map(binding => binding.data ? { ...binding, data: source(binding.data) } : binding),
+  }))
   return {
-    ...chart, title: source(chart.title), groups: chart.groups.map((group) => ({ ...group, series: group.series.map(series) })),
+    ...chart, ...(dashboards && { dashboards }), title: source(chart.title), groups: chart.groups.map((group) => ({ ...group, series: group.series.map(series) })),
     axes: chart.axes.map((axis) => ({ ...axis, title: source(axis.title) })),
   }
 }
