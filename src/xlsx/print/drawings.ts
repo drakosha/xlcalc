@@ -26,6 +26,7 @@ export function printDrawingBounds(anchor: DrawingAnchor, geometry: PrintSheetGe
 function drawingBounds(anchor: DrawingAnchor, geometry: PrintSheetGeometry, scale: number, device?: PrintDeviceGeometry): PrintRect | undefined {
   if (anchor.kind === 'absolute') {
     const { x, y, width, height } = anchor.bounds
+    if (width <= 0 || height <= 0) return
     return { x: x * scale, y: y * scale, width: width * scale, height: height * scale }
   }
   const mark = ({ row, col, x, y }: DrawingMarker) => {
@@ -37,7 +38,11 @@ function drawingBounds(anchor: DrawingAnchor, geometry: PrintSheetGeometry, scal
   }
   const from = mark(anchor.from)
   if (!from) return
-  if (anchor.kind === 'oneCell') return { ...from, width: anchor.size.width * scale, height: anchor.size.height * scale }
+  if (anchor.kind === 'oneCell') {
+    const { width, height } = anchor.size
+    if (width <= 0 || height <= 0) return
+    return { ...from, width: width * scale, height: height * scale }
+  }
   const to = mark(anchor.to)
   if (to && to.x > from.x && to.y > from.y) return { ...from, width: to.x - from.x, height: to.y - from.y }
 }
@@ -88,7 +93,7 @@ export function projectPrintDrawings(
     if (!bounds) continue
     const regions = drawing.kind === 'note'
       ? noteRegions(drawing, bounds, page, geometry, options.device)
-      : projectPrintRect(drawing.kind === 'picture' && drawing.rotation ? rotatedBounds(bounds, drawing.rotation) : bounds,
+      : projectPrintRect('rotation' in drawing && drawing.rotation ? rotatedBounds(bounds, drawing.rotation) : bounds,
         page, geometry, options.device)
     if (regions.length) out.push({ drawing, bounds, regions })
   }

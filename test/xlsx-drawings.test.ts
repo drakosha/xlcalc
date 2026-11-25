@@ -3,7 +3,8 @@ import JSZip from 'jszip'
 import { describe, expect, it } from 'vitest'
 import { createSession } from '../src/index.js'
 import { readXlsxCharts, resolveChartData } from '../src/xlsx-charts.js'
-import { layoutPrintPages, printSheetGeometry, projectPrintDrawings, readXlsxDrawings, readXlsxWithPrint, writeXlsxWithPrint } from '../src/xlsx-print.js'
+import { readXlsxDrawingMarkup } from '../src/xlsx-drawingml.js'
+import { layoutPrintPages, printDrawingBounds, printSheetGeometry, projectPrintDrawings, readXlsxDrawings, readXlsxWithPrint, writeXlsxWithPrint } from '../src/xlsx-print.js'
 
 const kept = (name: string) => readFileSync(new URL('./excel/keep/open/' + name + '.xlsx', import.meta.url))
 
@@ -27,6 +28,76 @@ describe('XLSX drawings', () => {
     expect(Array.from(image!.slice(0, 8))).toEqual([137, 80, 78, 71, 13, 10, 26, 10])
     expect(samePart).toBe(image)
     expect(await file.readImage('xl/workbook.xml')).toBeUndefined()
+  })
+
+  it('keeps spreadsheet shapes, groups, connectors and linked content at their source ranges', async () => {
+    const xdr = 'http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing'
+    const a = 'http://schemas.openxmlformats.org/drawingml/2006/main'
+    const rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+    const from = '<xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff>' +
+      '<xdr:row>0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>'
+    const anchor = (content: string, printable = true) => '<xdr:oneCellAnchor>' + from +
+      '<xdr:ext cx="127000" cy="254000"/>' + content + `<xdr:clientData fPrintsWithSheet="${Number(printable)}"/></xdr:oneCellAnchor>`
+    const shape = '<xdr:sp><xdr:nvSpPr><xdr:cNvPr id="1" name="Shape"/><xdr:cNvSpPr/></xdr:nvSpPr>' +
+      '<xdr:spPr><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:sp>'
+    const group = '<xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id="2" name="Group"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr>' +
+      '<xdr:grpSpPr/>' + shape + '</xdr:grpSp>'
+    const connector = '<xdr:cxnSp><xdr:nvCxnSpPr><xdr:cNvPr id="3" name="Line"/><xdr:cNvCxnSpPr/></xdr:nvCxnSpPr>' +
+      '<xdr:spPr><a:xfrm rot="5400000"/><a:prstGeom prst="line"><a:avLst/></a:prstGeom></xdr:spPr></xdr:cxnSp>'
+    const graphic = '<xdr:graphicFrame><xdr:nvGraphicFramePr><xdr:cNvPr id="4" name="Diagram"/><xdr:cNvGraphicFramePr/>' +
+      '</xdr:nvGraphicFramePr><xdr:xfrm/><a:graphic><a:graphicData uri="urn:test:diagram"/></a:graphic></xdr:graphicFrame>'
+    const content = '<xdr:contentPart r:id="embedded"/>'
+    const xml = `<xdr:wsDr xmlns:xdr="${xdr}" xmlns:a="${a}" xmlns:r="${rel}">` +
+      [anchor(shape), anchor(group), anchor(connector, false), anchor(graphic), anchor(content)].join('') + '</xdr:wsDr>'
+    const bytes = await withPart('picture-values', 'xl/drawings/drawing1.xml', () => xml)
+    const [{ drawings, issues }, markup, charts] = await Promise.all([
+      readXlsxDrawings(bytes), readXlsxDrawingMarkup(bytes), readXlsxCharts(bytes),
+    ])
+    expect(issues).toEqual([])
+    expect(charts).toEqual({ charts: [], issues: [] })
+    expect(drawings).toMatchObject([
+      { kind: 'shape', name: 'Shape' },
+      { kind: 'group', name: 'Group' },
+      { kind: 'connector', name: 'Line', rotation: 90, printable: false },
+      { kind: 'graphicFrame', name: 'Diagram', graphicDataUri: 'urn:test:diagram' },
+      { kind: 'contentPart', relationshipId: 'embedded' },
+    ])
+    const drawingPart = markup.parts.find(part => part.name === 'xl/drawings/drawing1.xml')!
+    for (const [index, declaration] of [shape, group, connector, graphic, content].entries()) {
+      const object = drawings[index]
+      if (!('source' in object)) throw new Error('Missing drawing source')
+      expect(object.source.part).toBe(drawingPart.name)
+      expect(drawingPart.text.slice(object.source.start, object.source.end)).toBe(declaration)
+    }
+  })
+
+  it.each([[0, 0], [152400, 12]])('reads a stored zero picture height with transform extent %s', async (height, expectedHeight) => {
+    const bytes = await withPart('picture-values', 'xl/drawings/drawing1.xml', xml => xml
+      .replace('<xdr:twoCellAnchor editAs="oneCell">', '<xdr:oneCellAnchor>')
+      .replace('</xdr:twoCellAnchor>', '</xdr:oneCellAnchor>')
+      .replace(/<xdr:to>[\s\S]*?<\/xdr:to>/, '<xdr:ext cx="127000" cy="0"/>')
+      .replace(/<a:ext cx="[0-9]+" cy="[0-9]+"\/>/, `<a:ext cx="254000" cy="${height}"/>`))
+    const { issues, drawings: [picture] } = await readXlsxDrawings(bytes)
+    expect(issues).toEqual([])
+    expect(picture).toMatchObject({ kind: 'picture', anchor: { kind: 'oneCell', size: { width: 10, height: expectedHeight } } })
+    const bounds = printDrawingBounds(picture.anchor, printSheetGeometry({}))
+    expect(bounds?.height).toBe(expectedHeight || undefined)
+  })
+
+  it('reads a VML note without a cell anchor using the absolute coordinates saved in its style', async () => {
+    const created = await writeXlsxWithPrint({ book: { sheets: [{ name: 'S', cells: { A2: { note: { text: 'note' } } } }] } }, [])
+    const zip = await JSZip.loadAsync(created.data)
+    const part = zip.file(/\.vml$/)[0]
+    const xml = (await part.async('string'))
+      .replace(/<x:Anchor>[^<]*<\/x:Anchor>/, '')
+      .replace(/margin-left:[^;]+;margin-top:[^;]+;width:[^;]+;height:[^;]+;/,
+        'margin-left:27.5pt;margin-top:4.5pt;width:96px;height:60px;')
+    zip.file(part.name, xml)
+    const { issues, drawings } = await readXlsxDrawings(await zip.generateAsync({ type: 'uint8array' }))
+    expect(issues).toEqual([])
+    expect(drawings).toMatchObject([{ kind: 'note', cell: 'A2', hidden: true,
+      anchor: { kind: 'absolute', bounds: { x: 27.5, y: 4.5, width: 72, height: 45 } },
+    }])
   })
 
   it.each([

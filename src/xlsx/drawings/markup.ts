@@ -3,15 +3,8 @@ import { relsOf, type Rel } from '../read/package.js'
 import type { ReadXlsxOptions } from '../types.js'
 import { markupXml } from './markup-xml.js'
 import { drawingParts, openDrawingPackage, packageContentTypes } from './package.js'
-import type { DrawingReadIssue } from './types.js'
+import type { DrawingReadIssue, XlsxMarkupSource } from './types.js'
 import { drawingXml } from './xml.js'
-
-/** Offsets in the UTF-16 text returned for the containing part. */
-export interface XlsxMarkupSource {
-  readonly part: string
-  readonly start: number
-  readonly end: number
-}
 
 /** A relationship declared by the source part. Internal targets are package paths. */
 export interface XlsxMarkupRelationship {

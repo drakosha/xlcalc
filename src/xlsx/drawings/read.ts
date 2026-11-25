@@ -1,15 +1,22 @@
 import { isChartReference, isDrawingNamespace, readPictureFill, readTransform, relationshipId, type DrawingPercentage } from 'ooxml-core/drawingml'
 import { formatAddress, MAX_COLS, MAX_ROWS } from '../../model.js'
 import type { ReadXlsxOptions } from '../types.js'
-import { attributes, element, elements, flag } from '../xml/scan.js'
+import { attributes, element, elements, flag, ownEntry } from '../xml/scan.js'
 import { decodeXml } from '../xml/text.js'
-import { anchorOf, vmlAnchor, xmlNumber } from './anchors.js'
+import { anchorOf, vmlAnchor, vmlStyleAnchor, xmlNumber } from './anchors.js'
 import { drawingParts, openDrawingPackage, packageContentTypes, type DrawingPart } from './package.js'
-import type { DrawingReadIssue, NoteDrawing, PictureDrawing, XlsxDrawing, XlsxDrawings } from './types.js'
+import type { DrawingReadIssue, NoteDrawing, ShapeDrawing, XlsxDrawing, XlsxDrawings } from './types.js'
 import { drawingXml, type DrawingXml, type DrawingXmlNode } from './xml.js'
 
 const drawingNamespace = 'http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing'
 const strictDrawingNamespace = 'http://purl.oclc.org/ooxml/drawingml/spreadsheetDrawing'
+const drawing2010Namespace = 'http://schemas.microsoft.com/office/excel/2010/spreadsheetDrawing'
+const objectKinds: Readonly<Record<string, ShapeDrawing['kind'] | 'picture'>> = {
+  pic: 'picture', sp: 'shape', grpSp: 'group', cxnSp: 'connector', graphicFrame: 'graphicFrame', contentPart: 'contentPart',
+}
+const nonVisualNames: Readonly<Record<string, string>> = {
+  pic: 'nvPicPr', sp: 'nvSpPr', grpSp: 'nvGrpSpPr', cxnSp: 'nvCxnSpPr', graphicFrame: 'nvGraphicFramePr',
+}
 
 const compatibilityNamespace = 'http://schemas.openxmlformats.org/markup-compatibility/2006'
 const chartExNamespace = 'http://schemas.microsoft.com/office/drawing/2014/chartex'
@@ -25,7 +32,10 @@ function drawingChildren(xml: DrawingXml, node: DrawingXmlNode): readonly Drawin
       const requires = xml.attribute(branch, '', 'Requires')?.trim()
       return requires && requires.split(/\s+/).every(prefix => {
         const ns = branch.namespaces.get(prefix)
-        return ns === chartExNamespace || ns === chartEx2015Namespace || (ns !== undefined && isDrawingNamespace(ns))
+        if (ns === undefined) return false
+        return ns === chartEx2015Namespace || ns === drawing2010Namespace ||
+          ns === drawingNamespace || ns === strictDrawingNamespace ||
+          isChartReference({ ns, local: 'chart' }) || isDrawingNamespace(ns)
       })
     }) ?? branches.find(branch => branch.local === 'Fallback')
     return branch ? drawingChildren(xml, branch) : []
@@ -48,14 +58,14 @@ function cropFraction(side: DrawingPercentage | undefined): number {
   return (xmlNumber(side.raw) ?? 0) / 100000
 }
 
-export function frames(part: DrawingPart, issues: DrawingReadIssue[], onlyCharts: boolean): (PictureDrawing | Extract<XlsxDrawing, { kind: 'chart' }>)[] {
+export function frames(part: DrawingPart, issues: DrawingReadIssue[], onlyCharts: boolean): Exclude<XlsxDrawing, NoteDrawing>[] {
   const { xml, sheet } = part
   const access = drawingXml(xml)
   if (!access) return []
   const root = access.root
   if (root.ns !== drawingNamespace && root.ns !== strictDrawingNamespace) return []
   const hostNode = (node: DrawingXmlNode) => node.ns === root.ns
-  const drawings: (PictureDrawing | Extract<XlsxDrawing, { kind: 'chart' }>)[] = []
+  const drawings: Exclude<XlsxDrawing, NoteDrawing>[] = []
   const report = (reason: DrawingReadIssue['reason']) => issues.push({ sheet: sheet.name, part: part.part, reason })
   for (const [index, item] of access.children(root).entries()) {
     if (!hostNode(item) || item.local === 'extLst') continue
@@ -63,29 +73,61 @@ export function frames(part: DrawingPart, issues: DrawingReadIssue[], onlyCharts
       if (!onlyCharts) report('unsupportedDrawing')
       continue
     }
-    const children = drawingChildren(access, item).filter(hostNode)
-    const object = children.find((node) => node.local === 'pic' || node.local === 'graphicFrame')
-    const reference = object?.local === 'graphicFrame' ? chartReference(access, object) : undefined
-    const kind = object?.local === 'pic' ? 'picture' : reference ? 'chart' : undefined
+    const children = drawingChildren(access, item)
+    const object = children.find(node =>
+      (hostNode(node) && Object.hasOwn(objectKinds, node.local)) ||
+      (node.ns === drawing2010Namespace && node.local === 'contentPart'))
+    const objectKind = object && ownEntry(objectKinds, object.local)
+    const reference = objectKind === 'graphicFrame' && object ? chartReference(access, object) : undefined
+    const kind = reference ? 'chart' : objectKind
     if (onlyCharts && kind !== 'chart') continue
     if (!kind || !object) {
       report('unsupportedDrawing')
       continue
     }
-    const anchor = anchorOf(xml, item)
+
+    const properties = access.children(object).filter(child => child.ns === object.ns)
+    const shape = properties.find(node => node.local === 'spPr' || node.local === 'grpSpPr')
+    const xfrm = properties.find(node => node.local === 'xfrm') ?? (shape && access.children(shape)
+      .find(node => node.local === 'xfrm' && isDrawingNamespace(node.ns)))
+    const transform = xfrm && readTransform(access, xfrm)
+    const anchor = anchorOf(xml, item, transform?.extents[0])
     if (!anchor) {
       report('invalidAnchor')
       continue
     }
-    const properties = access.children(object).filter(hostNode)
-    const nonVisual = properties.find(node => node.local === (kind === 'picture' ? 'nvPicPr' : 'nvGraphicFramePr'))
+
+    const nonVisualName = ownEntry(nonVisualNames, object.local)
+    const nonVisual = nonVisualName && properties.find(node => node.local === nonVisualName)
     const info = nonVisual && access.children(nonVisual).find(node => hostNode(node) && node.local === 'cNvPr')
-    const { name, descr, hidden } = info?.attributes ?? {}
-    const client = children.find((node) => node.local === 'clientData')
+    const { name, descr, hidden } = info ? info.attributes : {}
+    const client = children.find(node => hostNode(node) && node.local === 'clientData')
     const frame = {
       id: sheet.part + '#' + part.part + '#' + index, sheet: sheet.name, sheetKind: sheet.kind, anchor,
       ...(name === undefined ? {} : { name: decodeXml(name) }),
       hidden: flag(hidden), printable: !client || flag(client.attributes.fPrintsWithSheet, true),
+    }
+    const rotation = xmlNumber(transform?.rotation)
+    const orientation = {
+      ...(descr === undefined ? {} : { alt: decodeXml(descr) }),
+      ...(rotation ? { rotation: rotation / 60000 } : {}),
+      ...(flag(transform?.flipHorizontal) ? { flipX: true } : {}),
+      ...(flag(transform?.flipVertical) ? { flipY: true } : {}),
+    }
+    if (kind !== 'picture' && kind !== 'chart') {
+      const graphic = kind === 'graphicFrame' ? access.children(object)
+        .find(node => node.local === 'graphic' && isDrawingNamespace(node.ns)) : undefined
+      const graphicData = graphic && access.children(graphic)
+        .find(node => node.local === 'graphicData' && isDrawingNamespace(node.ns))
+      const graphicDataUri = graphicData && access.attribute(graphicData, '', 'uri')
+      const id = kind === 'contentPart' ? relationshipId(access, object, 'id') : undefined
+      drawings.push({
+        ...frame, kind, ...orientation,
+        source: { part: part.part, start: object.start, end: object.end },
+        ...(graphicDataUri !== undefined && { graphicDataUri }),
+        ...(id !== undefined && { relationshipId: id }),
+      })
+      continue
     }
     const fill = kind === 'picture' ? properties.find(node => node.local === 'blipFill') : undefined
     const picture = fill && readPictureFill(access, fill)
@@ -101,18 +143,10 @@ export function frames(part: DrawingPart, issues: DrawingReadIssue[], onlyCharts
       drawings.push({ ...frame, kind: 'chart', part: rel.target })
       continue
     }
-    const shape = properties.find(node => node.local === 'spPr')
-    const xfrm = shape && access.children(shape).find(node => node.local === 'xfrm' && isDrawingNamespace(node.ns))
-    const transform = xfrm && readTransform(access, xfrm)
-    const rotation = xmlNumber(transform?.rotation)
     const crop = picture?.rectangles[0]
     const hasCrop = crop && (crop.left || crop.top || crop.right || crop.bottom)
     drawings.push({
-      ...frame, kind: 'picture', part: rel.target,
-      ...(descr === undefined ? {} : { alt: decodeXml(descr) }),
-      ...(rotation ? { rotation: rotation / 60000 } : {}),
-      ...(flag(transform?.flipHorizontal) ? { flipX: true } : {}),
-      ...(flag(transform?.flipVertical) ? { flipY: true } : {}),
+      ...frame, kind: 'picture', part: rel.target, ...orientation,
       ...(hasCrop ? { crop: {
         left: cropFraction(crop.left), top: cropFraction(crop.top),
         right: cropFraction(crop.right), bottom: cropFraction(crop.bottom),
@@ -130,13 +164,14 @@ function noteDrawings(part: DrawingPart, issues: DrawingReadIssue[]): NoteDrawin
     const body = client.body ?? ''
     const row = xmlNumber(element(body, 'Row')?.body)
     const col = xmlNumber(element(body, 'Column')?.body)
-    const anchor = vmlAnchor(element(body, 'Anchor')?.body)
+    const attrs = attributes(shape.attrs)
+    const explicitAnchor = element(body, 'Anchor')
+    const anchor = explicitAnchor ? vmlAnchor(explicitAnchor.body) : vmlStyleAnchor(decodeXml(attrs.style ?? ''))
     if (!anchor || row === undefined || col === undefined || !Number.isInteger(row) || !Number.isInteger(col) ||
         row < 0 || row >= MAX_ROWS || col < 0 || col >= MAX_COLS) {
       issues.push({ sheet: part.sheet.name, part: part.part, reason: 'invalidAnchor' })
       continue
     }
-    const attrs = attributes(shape.attrs)
     const cell = formatAddress(row, col)
     const print = element(body, 'PrintObject')
     const visible = element(body, 'Visible')
@@ -153,8 +188,8 @@ function noteDrawings(part: DrawingPart, issues: DrawingReadIssue[]): NoteDrawin
 }
 
 /**
- * Reads a file's drawings with their anchors: pictures over the grid (bytes on demand by `readImage`), note boxes and
- * chart frames. A note box's text is its cell's `note`.
+ * Reads a file's anchored drawing objects, note boxes and chart frames. Picture bytes are available through
+ * `readImage`. Other DrawingML objects include their location in `readXlsxDrawingMarkup`. A note box's text is its cell's `note`.
  */
 export async function readXlsxDrawings(data: Uint8Array | ArrayBuffer, opts?: ReadXlsxOptions): Promise<XlsxDrawings> {
   const pkg = await openDrawingPackage(data, opts)
@@ -169,7 +204,7 @@ export async function readXlsxDrawings(data: Uint8Array | ArrayBuffer, opts?: Re
       continue
     }
     for (const drawing of frames(part, issues, false)) {
-      if (!parts.has(drawing.part.toLowerCase())) {
+      if ('part' in drawing && !parts.has(drawing.part.toLowerCase())) {
         issues.push({ sheet: drawing.sheet, part: drawing.part, reason: 'missingPart' })
         continue
       }

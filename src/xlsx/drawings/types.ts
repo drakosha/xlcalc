@@ -54,8 +54,28 @@ export interface ChartDrawing extends DrawingFrame {
   part: string
 }
 
-/** A picture, note box or chart frame of a sheet. */
-export type XlsxDrawing = PictureDrawing | NoteDrawing | ChartDrawing
+/** Offsets in the UTF-16 text returned for the containing part by `readXlsxDrawingMarkup`. */
+export interface XlsxMarkupSource {
+  readonly part: string
+  readonly start: number
+  readonly end: number
+}
+
+/** An anchored DrawingML object and its location in the detailed drawing markup. */
+export interface ShapeDrawing extends DrawingFrame {
+  kind: 'shape' | 'group' | 'connector' | 'graphicFrame' | 'contentPart'
+  source: XlsxMarkupSource
+  alt?: string
+  /** Clockwise degrees around the center of the anchor box. */
+  rotation?: number
+  flipX?: boolean
+  flipY?: boolean
+  graphicDataUri?: string
+  relationshipId?: string
+}
+
+/** An anchored picture, note, chart, or other DrawingML object on a sheet. */
+export type XlsxDrawing = PictureDrawing | NoteDrawing | ChartDrawing | ShapeDrawing
 
 /** A drawing the reader skipped: a bad anchor, a missing or external part, an unsupported drawing or chart. */
 export interface DrawingReadIssue {

@@ -25,7 +25,17 @@ function drawingMarker(xml: string, child: Placed | undefined): DrawingMarker | 
   return marker(at('row'), at('col'), at('colOff'), at('rowOff'), 1 / EMU_PER_POINT)
 }
 
-export function anchorOf(xml: string, anchor: Placed): DrawingAnchor | undefined {
+function extentInPoints(raw: string | undefined, transformed: string | undefined): number | undefined {
+  const saved = xmlNumber(raw)
+  if (saved === undefined || saved < 0) return
+  // MS-OI29500 §2.1.1364 and §2.1.1604. Office uses the transform for a zero extent.
+  const fallback = saved === 0 ? xmlNumber(transformed) : undefined
+  return (fallback !== undefined && fallback > 0 ? fallback : saved) / EMU_PER_POINT
+}
+
+export function anchorOf(
+  xml: string, anchor: Placed, transformedSize?: { width?: string; height?: string },
+): DrawingAnchor | undefined {
   const children = childrenOf(xml, anchor)
   const child = (name: string) => children.find((node) => node.local === name)
   const from = drawingMarker(xml, child('from'))
@@ -39,10 +49,10 @@ export function anchorOf(xml: string, anchor: Placed): DrawingAnchor | undefined
   const extent = child('ext')
   if (!extent) return
   const extentAttrs = attrsOf(xml, extent)
-  const cx = xmlNumber(extentAttrs.cx)
-  const cy = xmlNumber(extentAttrs.cy)
-  if (cx === undefined || cy === undefined || cx <= 0 || cy <= 0) return
-  const size = { width: cx / EMU_PER_POINT, height: cy / EMU_PER_POINT }
+  const width = extentInPoints(extentAttrs.cx, transformedSize?.width)
+  const height = extentInPoints(extentAttrs.cy, transformedSize?.height)
+  if (width === undefined || height === undefined) return
+  const size = { width, height }
   if (anchor.local === 'oneCellAnchor') return from && { kind: 'oneCell', from, size }
   const position = child('pos')
   if (!position) return
@@ -59,4 +69,34 @@ export function vmlAnchor(text: string | null | undefined): DrawingAnchor | unde
   const from = marker(top, left, x, y, POINTS_PER_PIXEL)
   const to = marker(bottom, right, endX, endY, POINTS_PER_PIXEL)
   if (from && to) return { kind: 'twoCell', from, to, editAs: 'twoCell' }
+}
+
+
+const vmlUnitPoints: Readonly<Record<string, number>> = {
+  pt: 1, px: POINTS_PER_PIXEL, in: 72, cm: 72 / 2.54, mm: 72 / 25.4, pc: 12,
+}
+
+function vmlPoints(value: string | undefined): number | undefined {
+  const match = value && /^([+-]?(?:\d+(?:\.\d*)?|\.\d+))(pt|px|in|cm|mm|pc)?$/i.exec(value)
+  if (!match) return
+  const result = Number(match[1]) * vmlUnitPoints[match[2]?.toLowerCase() ?? 'px']
+  if (Number.isFinite(result)) return result
+}
+
+/** Legacy note boxes can store their rectangle in VML style instead of x:Anchor. */
+export function vmlStyleAnchor(style: string): DrawingAnchor | undefined {
+  const values = new Map<string, string>()
+  for (const declaration of style.split(';')) {
+    const colon = declaration.indexOf(':')
+    if (colon < 0) continue
+    values.set(declaration.slice(0, colon).trim().toLowerCase(), declaration.slice(colon + 1).trim())
+  }
+  const position = values.get('position')?.toLowerCase()
+  if (position !== undefined && position !== 'absolute') return
+  const x = vmlPoints(values.get('margin-left') ?? values.get('left'))
+  const y = vmlPoints(values.get('margin-top') ?? values.get('top'))
+  const width = vmlPoints(values.get('width'))
+  const height = vmlPoints(values.get('height'))
+  if (x === undefined || y === undefined || width === undefined || height === undefined || width < 0 || height < 0) return
+  return { kind: 'absolute', bounds: { x, y, width, height } }
 }

@@ -1211,8 +1211,8 @@ Map the intersections of a rectangle with a page's sheet regions. The renderer a
 function readXlsxDrawings(data: ArrayBuffer | Uint8Array<ArrayBufferLike>, opts?: ReadXlsxOptions): Promise<XlsxDrawings>
 ```
 
-Reads a file's drawings with their anchors: pictures over the grid (bytes on demand by `readImage`), note boxes and
-chart frames. A note box's text is its cell's `note`.
+Reads a file's anchored drawing objects, note boxes and chart frames. Picture bytes are available through
+`readImage`. Other DrawingML objects include their location in [`readXlsxDrawingMarkup`](#xlcalcxlsxdrawingml-readxlsxdrawingmarkup). A note box's text is its cell's `note`.
 
 ### <a id="xlcalcxlsxprint-readxlsxwithprint"></a>`readXlsxWithPrint`
 
@@ -6925,6 +6925,24 @@ type SessionStructureResult =
   | StructureRefused
 ```
 
+### `ShapeDrawing`
+
+An anchored DrawingML object and its location in the detailed drawing markup.
+
+```ts
+interface ShapeDrawing extends DrawingFrame {
+  kind: 'shape' | 'group' | 'connector' | 'graphicFrame' | 'contentPart'
+  source: XlsxMarkupSource
+  alt?: string
+  /** Clockwise degrees around the center of the anchor box. */
+  rotation?: number
+  flipX?: boolean
+  flipY?: boolean
+  graphicDataUri?: string
+  relationshipId?: string
+}
+```
+
 ### `Sheet`
 
 A sheet of a [`Book`](#book).
@@ -8427,10 +8445,10 @@ interface XlsxCharts {
 
 ### `XlsxDrawing`
 
-A picture, note box or chart frame of a sheet.
+An anchored picture, note, chart, or other DrawingML object on a sheet.
 
 ```ts
-type XlsxDrawing = PictureDrawing | NoteDrawing | ChartDrawing
+type XlsxDrawing = PictureDrawing | NoteDrawing | ChartDrawing | ShapeDrawing
 ```
 
 ### `XlsxDrawingMarkup`
@@ -8621,7 +8639,7 @@ interface XlsxMarkupRelationship {
 
 ### `XlsxMarkupSource`
 
-Offsets in the UTF-16 text returned for the containing part.
+Offsets in the UTF-16 text returned for the containing part by [`readXlsxDrawingMarkup`](#xlcalcxlsxdrawingml-readxlsxdrawingmarkup).
 
 ```ts
 interface XlsxMarkupSource {

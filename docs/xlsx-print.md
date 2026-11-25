@@ -53,8 +53,8 @@ range when it supplies geometry for them.
 
 ## Pictures and note boxes
 
-`readXlsxDrawings(bytes, options?)` reads the file's drawing anchors, embedded picture references, note boxes and
-chart frames. Join a note box to the corresponding `sheet.cells[cell].note` for its text. The box describes its
+`readXlsxDrawings(bytes, options?)` reads anchored drawings, including shapes, groups, connectors, graphic frames,
+linked content, embedded pictures, note boxes and chart frames. Join a note box to the corresponding `sheet.cells[cell].note` for its text. The box describes its
 position, visibility and saved fill and stroke. A component can use `printDrawingBounds(anchor, geometry)` for the
 sheet coordinates, including for on-screen display. `readImage(part)` loads the bytes of a reported picture on demand
 and shares them across calls. A picture also carries its saved crop, rotation and flips when set.
@@ -62,12 +62,15 @@ and shares them across calls. A picture also carries its saved crop, rotation an
 `projectPrintDrawings(drawings, page, geometry, { setup, device })` projects one sheet's objects in drawing order.
 For a page returned by `layoutPrintWorkbook`, it selects the page's sheet from the supplied drawings. Pass the
 matching `settings.setup` and `target.deviceGeometry`. Each result has the full box in sheet points and its projected
-regions. Pictures and chart frames are clipped to the printed regions. A shown note box in `asDisplayed` mode
+regions. Anchored DrawingML objects are clipped to the printed regions. A shown note box in `asDisplayed` mode
 uses its full position on every page where it overlaps the print area. Apply the paper clip when rendering those
 boxes. The host can include object extents in the printable used range it passes to `printSheetGeometry`.
 
-Current object coverage includes embedded pictures anchored over the grid, VML note boxes and chart frames.
-Pictures placed inside cells, header/footer pictures and general DrawingML shapes use additional formats.
+Shapes, groups, connectors, non-chart graphic frames and linked content carry a `source` range into the detailed
+[Drawing and chart XML](#drawing-and-chart-xml). The full geometry and grouped children are available there.
+A zero-size drawing remains in the read model and has no page rectangle when both its anchor and transform
+leave a dimension at zero. A legacy note without an explicit cell anchor can supply a rectangle through its
+VML style. Pictures placed inside cells and header/footer pictures use separate formats.
 
 ## Chart data
 
