@@ -1,4 +1,4 @@
-import type { ChartDashboard } from 'ooxml-core/chartml'
+import type { ChartDashboard, ClassicChartPresentation } from 'ooxml-core/chartml'
 import type { CellValue } from '../../contract.js'
 import type { ChartDrawing, DrawingReadIssue } from '../drawings/types.js'
 
@@ -87,6 +87,8 @@ export interface ChartAxis {
 export interface XlsxChart {
   frame: ChartDrawing
   format?: 'extended'
+  /** Saved layout, legend and 3-D settings of a classic ChartML chart. */
+  presentation?: ClassicChartPresentation
   /** ChartEx dashboard declarations with their saved workbook bindings. */
   dashboards?: readonly ChartDashboard<ChartSource>[]
   title?: ChartSource

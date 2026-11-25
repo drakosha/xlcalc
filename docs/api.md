@@ -2774,6 +2774,19 @@ type ClassicChartFamily = 'area' | 'area3D' | 'bar' | 'bar3D' | 'bubble' | 'doug
   'line' | 'line3D' | 'ofPie' | 'pie' | 'pie3D' | 'radar' | 'scatter' | 'stock' | 'surface' | 'surface3D'
 ```
 
+### `ClassicChartPresentation`
+
+Presentation declarations shared by classic Word and Excel charts.
+
+```ts
+interface ClassicChartPresentation {
+    readonly title?: ChartTitlePlacement;
+    readonly legend?: ChartLegendPlacement;
+    readonly view3D?: ChartView3D;
+    readonly plotAreas?: readonly ChartPlotPlacement[];
+}
+```
+
 ### `ClearKind`
 
 What [`Session.clearCells`](#session) clears: the content and hyperlinks (Excel's ClearContents), the formatting (ClearFormats), or both and everything else (Clear).
@@ -8445,6 +8458,8 @@ A chart read from ChartML or ChartEx, joined to its frame from [`readXlsxDrawing
 interface XlsxChart {
   frame: ChartDrawing
   format?: 'extended'
+  /** Saved layout, legend and 3-D settings of a classic ChartML chart. */
+  presentation?: ClassicChartPresentation
   /** ChartEx dashboard declarations with their saved workbook bindings. */
   dashboards?: readonly ChartDashboard<ChartSource>[]
   title?: ChartSource

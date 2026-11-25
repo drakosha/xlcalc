@@ -90,6 +90,8 @@ draws the chart using the model, including the axis IDs, sparse point indexes an
 
 ChartEx dashboards expose their entrypoint, artifact declarations and data bindings through `chart.dashboards`.
 `resolveChartData` updates supported dashboard bindings from the workbook while preserving the saved chart.
+Classic ChartML charts expose saved manual layout, legend overrides, data-table flags and 3-D settings in
+`chart.presentation`.
 
 ## Drawing and chart XML
 

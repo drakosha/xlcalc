@@ -139,12 +139,13 @@ function chart(source: string, frame: ChartDrawing, theme: string[], issues: Dra
     const axis = projectAxis(item)
     return axis ? [axis] : []
   })
-  const legend = childOf(model.xml, 'legend')
+  const legend = model.presentation?.legend
   const visibility = childOf(model.xml, 'plotVisOnly')
   const blanks = val(model.xml, 'dispBlanksAs')
   return {
     frame, groups, axes, title: titleSource(model.titles[0]),
-    ...(legend ? { legend: { position: val(legend, 'legendPos'), overlay: flag(val(legend, 'overlay')) } } : {}),
+    ...(model.presentation && { presentation: model.presentation }),
+    ...(legend && { legend: { position: legend.position, overlay: legend.overlay ?? false } }),
     plotVisibleOnly: !visibility || flag(visibility.attributes.val, true),
     ...(blanks === 'gap' || blanks === 'span' || blanks === 'zero' ? { emptyCells: blanks } : {}),
     style: style(xml, childOf(xml.root, 'spPr'), theme),

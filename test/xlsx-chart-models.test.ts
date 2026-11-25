@@ -152,3 +152,20 @@ it('reads a dashboard-only ChartEx with saved data bindings and inline and linke
   expect(resolved.dashboards?.[0].bindings[0].data?.points).toEqual([{ index: 0, value: 123 }])
   expect(chart.dashboards?.[0].bindings[0].data?.points).toEqual([{ index: 1, value: 200 }])
 })
+
+it('exposes manual plot layout, 3D view and legend overrides on the public chart', async () => {
+  const chart = `<c:chartSpace xmlns:c="${CHART}"><c:chart><c:title><c:layout/></c:title>` +
+    '<c:view3D><c:rotX val="-20"/><c:hPercent val="125%"/><c:rotY/><c:depthPercent val="180"/><c:rAngAx val="0"/>' +
+    '</c:view3D><c:plotArea><c:layout><c:manualLayout><c:layoutTarget val="inner"/><c:wMode val="edge"/>' +
+    '<c:x val="0"/><c:w val="0.75"/></c:manualLayout></c:layout><c:bar3DChart/>' +
+    '<c:dTable><c:showKeys/></c:dTable></c:plotArea><c:legend><c:legendPos/>' +
+    '<c:legendEntry><c:idx val="1"/><c:delete/></c:legendEntry><c:overlay/></c:legend></c:chart></c:chartSpace>'
+  const { charts: [model], issues } = await readXlsxCharts(await chartFile(chart))
+  expect(issues).toEqual([])
+  expect(model.presentation).toMatchObject({
+    title: { layout: {} }, view3D: { rotationX: -20, rotationY: 0, heightPercent: 125, depthPercent: 180, rightAngleAxes: false },
+    plotAreas: [{ layout: { manual: { target: 'inner', widthMode: 'edge', x: 0, width: 0.75 } }, dataTable: { legendKeys: true } }],
+    legend: { position: 'r', overlay: true, entries: [{ index: 1, deleted: true }] },
+  })
+  expect(model.legend).toEqual({ position: 'r', overlay: true })
+})
