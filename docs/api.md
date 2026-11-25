@@ -2635,6 +2635,9 @@ A chart frame, its ChartML part read by [`readXlsxCharts`](#xlcalcxlsxcharts-rea
 interface ChartDrawing extends DrawingFrame {
   kind: 'chart'
   part: string
+  rotation?: number
+  flipX?: boolean
+  flipY?: boolean
 }
 ```
 
@@ -3349,6 +3352,7 @@ type DrawingAnchor =
   | { kind: 'twoCell'; from: DrawingMarker; to: DrawingMarker; editAs: 'twoCell' | 'oneCell' | 'absolute' }
   | { kind: 'oneCell'; from: DrawingMarker; size: PrintSize }
   | { kind: 'absolute'; bounds: PrintRect }
+  | GroupChildAnchor
 ```
 
 ### `DrawingMarker`
@@ -4208,6 +4212,37 @@ interface GridReference extends ReferenceSpan, CellRect {
   sheet?: string
   sheetLast?: string
   spill?: true
+}
+```
+
+### `GroupChildAnchor`
+
+A member positioned in its parent group's child coordinate space.
+
+```ts
+interface GroupChildAnchor {
+  kind: 'groupChild'
+  parent: DrawingAnchor
+  /** Position and size as fractions of the parent group's child extent. */
+  fractions?: PrintRect
+  /** The ratio of the enclosing group's saved width to height, before ancestor transforms. */
+  parentAspect?: number
+  /** The member's saved aspect ratio before its group scales either axis. */
+  childAspect?: number
+  parentRotation?: number
+  parentFlipX?: boolean
+  parentFlipY?: boolean
+}
+```
+
+### `GroupDrawing`
+
+A drawing group whose members are returned in declaration order.
+
+```ts
+interface GroupDrawing extends DrawingShape {
+  kind: 'group'
+  children: (PictureDrawing | ChartDrawing | ShapeDrawing)[]
 }
 ```
 
@@ -6930,17 +6965,7 @@ type SessionStructureResult =
 An anchored DrawingML object and its location in the detailed drawing markup.
 
 ```ts
-interface ShapeDrawing extends DrawingFrame {
-  kind: 'shape' | 'group' | 'connector' | 'graphicFrame' | 'contentPart'
-  source: XlsxMarkupSource
-  alt?: string
-  /** Clockwise degrees around the center of the anchor box. */
-  rotation?: number
-  flipX?: boolean
-  flipY?: boolean
-  graphicDataUri?: string
-  relationshipId?: string
-}
+type ShapeDrawing = (DrawingShape & { kind: 'shape' | 'connector' | 'graphicFrame' | 'contentPart' }) | GroupDrawing
 ```
 
 ### `Sheet`

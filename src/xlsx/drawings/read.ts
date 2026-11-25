@@ -1,11 +1,11 @@
-import { isChartReference, isDrawingNamespace, readPictureFill, readTransform, relationshipId, type DrawingPercentage } from 'ooxml-core/drawingml'
+import { isChartReference, isDrawingNamespace, readPictureFill, readTransform, relationshipId, type DrawingPercentage, type DrawingTransform } from 'ooxml-core/drawingml'
 import { formatAddress, MAX_COLS, MAX_ROWS } from '../../model.js'
 import type { ReadXlsxOptions } from '../types.js'
 import { attributes, element, elements, flag, ownEntry } from '../xml/scan.js'
 import { decodeXml } from '../xml/text.js'
-import { anchorOf, vmlAnchor, vmlStyleAnchor, xmlNumber } from './anchors.js'
+import { anchorOf, groupChildAnchor, vmlAnchor, vmlStyleAnchor, xmlNumber } from './anchors.js'
 import { drawingParts, openDrawingPackage, packageContentTypes, type DrawingPart } from './package.js'
-import type { DrawingReadIssue, NoteDrawing, ShapeDrawing, XlsxDrawing, XlsxDrawings } from './types.js'
+import type { ChartDrawing, DrawingAnchor, DrawingReadIssue, NoteDrawing, ShapeDrawing, XlsxDrawing, XlsxDrawings } from './types.js'
 import { drawingXml, type DrawingXml, type DrawingXmlNode } from './xml.js'
 
 const drawingNamespace = 'http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing'
@@ -66,53 +66,55 @@ export function frames(part: DrawingPart, issues: DrawingReadIssue[], onlyCharts
   if (root.ns !== drawingNamespace && root.ns !== strictDrawingNamespace) return []
   const hostNode = (node: DrawingXmlNode) => node.ns === root.ns
   const drawings: Exclude<XlsxDrawing, NoteDrawing>[] = []
+  const charts: ChartDrawing[] = []
+  const isObject = (node: DrawingXmlNode) =>
+    (hostNode(node) && Object.hasOwn(objectKinds, node.local)) ||
+    (node.ns === drawing2010Namespace && node.local === 'contentPart')
   const report = (reason: DrawingReadIssue['reason']) => issues.push({ sheet: sheet.name, part: part.part, reason })
-  for (const [index, item] of access.children(root).entries()) {
-    if (!hostNode(item) || item.local === 'extLst') continue
-    if (!['twoCellAnchor', 'oneCellAnchor', 'absoluteAnchor'].includes(item.local)) {
-      if (!onlyCharts) report('unsupportedDrawing')
-      continue
-    }
-    const children = drawingChildren(access, item)
-    const object = children.find(node =>
-      (hostNode(node) && Object.hasOwn(objectKinds, node.local)) ||
-      (node.ns === drawing2010Namespace && node.local === 'contentPart'))
-    const objectKind = object && ownEntry(objectKinds, object.local)
-    const reference = objectKind === 'graphicFrame' && object ? chartReference(access, object) : undefined
+  const readObject = (
+    object: DrawingXmlNode, id: string, inherited: { hidden: boolean; printable: boolean },
+    locate: (transform: DrawingTransform<DrawingXmlNode> | undefined) => DrawingAnchor | undefined,
+  ): Exclude<XlsxDrawing, NoteDrawing> | undefined => {
+    const objectKind = ownEntry(objectKinds, object.local)
+    const reference = objectKind === 'graphicFrame' ? chartReference(access, object) : undefined
     const kind = reference ? 'chart' : objectKind
-    if (onlyCharts && kind !== 'chart') continue
-    if (!kind || !object) {
-      report('unsupportedDrawing')
-      continue
-    }
+    if (!kind || (onlyCharts && kind !== 'chart' && kind !== 'group')) return
 
     const properties = access.children(object).filter(child => child.ns === object.ns)
     const shape = properties.find(node => node.local === 'spPr' || node.local === 'grpSpPr')
     const xfrm = properties.find(node => node.local === 'xfrm') ?? (shape && access.children(shape)
       .find(node => node.local === 'xfrm' && isDrawingNamespace(node.ns)))
     const transform = xfrm && readTransform(access, xfrm)
-    const anchor = anchorOf(xml, item, transform?.extents[0])
+    const anchor = locate(transform)
     if (!anchor) {
       report('invalidAnchor')
-      continue
+      return
     }
 
     const nonVisualName = ownEntry(nonVisualNames, object.local)
     const nonVisual = nonVisualName && properties.find(node => node.local === nonVisualName)
     const info = nonVisual && access.children(nonVisual).find(node => hostNode(node) && node.local === 'cNvPr')
     const { name, descr, hidden } = info ? info.attributes : {}
-    const client = children.find(node => hostNode(node) && node.local === 'clientData')
     const frame = {
-      id: sheet.part + '#' + part.part + '#' + index, sheet: sheet.name, sheetKind: sheet.kind, anchor,
+      id, sheet: sheet.name, sheetKind: sheet.kind, anchor,
       ...(name === undefined ? {} : { name: decodeXml(name) }),
-      hidden: flag(hidden), printable: !client || flag(client.attributes.fPrintsWithSheet, true),
+      hidden: inherited.hidden || flag(hidden), printable: inherited.printable,
     }
     const rotation = xmlNumber(transform?.rotation)
     const orientation = {
-      ...(descr === undefined ? {} : { alt: decodeXml(descr) }),
       ...(rotation ? { rotation: rotation / 60000 } : {}),
       ...(flag(transform?.flipHorizontal) ? { flipX: true } : {}),
       ...(flag(transform?.flipVertical) ? { flipY: true } : {}),
+    }
+    const alternativeText = descr === undefined ? {} : { alt: decodeXml(descr) }
+    const source = { part: part.part, start: object.start, end: object.end }
+    if (kind === 'group') {
+      const members = drawingChildren(access, object).filter(isObject)
+      const children = members.flatMap((member, index) => {
+        const drawing = readObject(member, id + '#' + index, frame, child => groupChildAnchor(anchor, transform, child))
+        return drawing ? [drawing] : []
+      })
+      return { ...frame, kind, source, children, ...orientation, ...alternativeText }
     }
     if (kind !== 'picture' && kind !== 'chart') {
       const graphic = kind === 'graphicFrame' ? access.children(object)
@@ -121,39 +123,56 @@ export function frames(part: DrawingPart, issues: DrawingReadIssue[], onlyCharts
         .find(node => node.local === 'graphicData' && isDrawingNamespace(node.ns))
       const graphicDataUri = graphicData && access.attribute(graphicData, '', 'uri')
       const id = kind === 'contentPart' ? relationshipId(access, object, 'id') : undefined
-      drawings.push({
-        ...frame, kind, ...orientation,
-        source: { part: part.part, start: object.start, end: object.end },
+      return {
+        ...frame, kind, source, ...orientation, ...alternativeText,
         ...(graphicDataUri !== undefined && { graphicDataUri }),
         ...(id !== undefined && { relationshipId: id }),
-      })
-      continue
+      }
     }
     const fill = kind === 'picture' ? properties.find(node => node.local === 'blipFill') : undefined
     const picture = fill && readPictureFill(access, fill)
     const blip = picture && picture.blips[0]
-    const id = reference ? relationshipId(access, reference, 'id') : blip ? blip.embed ?? blip.link : undefined
+    const relationship = reference ? relationshipId(access, reference, 'id') : blip ? blip.embed ?? blip.link : undefined
     const relationshipKind = kind === 'picture' ? 'image' : reference?.ns === chartExNamespace ? 'chartEx' : 'chart'
-    const rel = part.rels.find((link) => link.id === id && link.kind === relationshipKind)
+    const rel = part.rels.find((link) => link.id === relationship && link.kind === relationshipKind)
     if (!rel || rel.external) {
       report(rel?.external && kind === 'picture' ? 'externalImage' : 'missingPart')
-      continue
+      return
     }
     if (kind === 'chart') {
-      drawings.push({ ...frame, kind: 'chart', part: rel.target })
-      continue
+      const drawing: ChartDrawing = { ...frame, kind, part: rel.target, ...orientation }
+      if (onlyCharts) charts.push(drawing)
+      return drawing
     }
     const crop = picture?.rectangles[0]
     const hasCrop = crop && (crop.left || crop.top || crop.right || crop.bottom)
-    drawings.push({
-      ...frame, kind: 'picture', part: rel.target, ...orientation,
+    return {
+      ...frame, kind: 'picture', part: rel.target, ...orientation, ...alternativeText,
       ...(hasCrop ? { crop: {
         left: cropFraction(crop.left), top: cropFraction(crop.top),
         right: cropFraction(crop.right), bottom: cropFraction(crop.bottom),
       } } : {}),
-    })
+    }
   }
-  return drawings
+  for (const [index, item] of access.children(root).entries()) {
+    if (!hostNode(item) || item.local === 'extLst') continue
+    if (!['twoCellAnchor', 'oneCellAnchor', 'absoluteAnchor'].includes(item.local)) {
+      if (!onlyCharts) report('unsupportedDrawing')
+      continue
+    }
+    const children = drawingChildren(access, item)
+    const object = children.find(isObject)
+    if (!object) {
+      if (!onlyCharts) report('unsupportedDrawing')
+      continue
+    }
+    const client = children.find(node => hostNode(node) && node.local === 'clientData')
+    const printable = !client || flag(client.attributes.fPrintsWithSheet, true)
+    const id = sheet.part + '#' + part.part + '#' + index
+    const drawing = readObject(object, id, { hidden: false, printable }, transform => anchorOf(xml, item, transform?.extents[0]))
+    if (drawing && !onlyCharts) drawings.push(drawing)
+  }
+  return onlyCharts ? charts : drawings
 }
 
 function noteDrawings(part: DrawingPart, issues: DrawingReadIssue[]): NoteDrawing[] {
@@ -198,22 +217,29 @@ export async function readXlsxDrawings(data: Uint8Array | ArrayBuffer, opts?: Re
   const parts = new Set(pkg.archive.names.map((part) => part.toLowerCase()))
   const pictures = new Set<string>()
   let contentType: Awaited<ReturnType<typeof packageContentTypes>> | undefined
+  const loadAssets = async (drawing: Exclude<XlsxDrawing, NoteDrawing>): Promise<boolean> => {
+    if ('part' in drawing && !parts.has(drawing.part.toLowerCase())) {
+      issues.push({ sheet: drawing.sheet, part: drawing.part, reason: 'missingPart' })
+      return false
+    }
+    if (drawing.kind === 'picture') {
+      contentType ??= await packageContentTypes(pkg.archive)
+      drawing.contentType = contentType(drawing.part)
+      pictures.add(drawing.part.toLowerCase())
+    } else if (drawing.kind === 'group') {
+      const children = []
+      for (const child of drawing.children) if (await loadAssets(child)) children.push(child)
+      drawing.children = children
+    }
+    return true
+  }
   for await (const part of drawingParts(pkg, issues, true)) {
     if (part.kind === 'vmlDrawing') {
       for (const drawing of noteDrawings(part, issues)) drawings.push(drawing)
       continue
     }
     for (const drawing of frames(part, issues, false)) {
-      if ('part' in drawing && !parts.has(drawing.part.toLowerCase())) {
-        issues.push({ sheet: drawing.sheet, part: drawing.part, reason: 'missingPart' })
-        continue
-      }
-      if (drawing.kind === 'picture') {
-        contentType ??= await packageContentTypes(pkg.archive)
-        drawing.contentType = contentType(drawing.part)
-        pictures.add(drawing.part.toLowerCase())
-      }
-      drawings.push(drawing)
+      if (await loadAssets(drawing)) drawings.push(drawing)
     }
   }
   const images = new Map<string, Promise<Uint8Array | undefined>>()

@@ -1,7 +1,8 @@
+import type { DrawingTransform } from 'ooxml-core/drawingml'
 import { MAX_COLS, MAX_ROWS } from '../../model.js'
 import { attrsOf, childrenOf, type Placed } from '../keep/xml.js'
-import { element } from '../xml/scan.js'
-import type { DrawingAnchor, DrawingMarker } from './types.js'
+import { element, flag } from '../xml/scan.js'
+import type { DrawingAnchor, DrawingMarker, GroupChildAnchor } from './types.js'
 
 const EMU_PER_POINT = 12700
 const POINTS_PER_PIXEL = 0.75
@@ -60,6 +61,40 @@ export function anchorOf(
   const x = xmlNumber(positionAttrs.x)
   const y = xmlNumber(positionAttrs.y)
   if (x !== undefined && y !== undefined) return { kind: 'absolute', bounds: { x: x / EMU_PER_POINT, y: y / EMU_PER_POINT, ...size } }
+}
+
+/** Map saved child offsets into the parent's DrawingML child coordinate box. */
+export function groupChildAnchor(
+  parent: DrawingAnchor, group: DrawingTransform<unknown> | undefined, child: DrawingTransform<unknown> | undefined,
+): GroupChildAnchor {
+  const anchor: GroupChildAnchor = { kind: 'groupChild', parent }
+  if (!group) return anchor
+  const parentWidth = xmlNumber(group.extents[0]?.width)
+  const parentHeight = xmlNumber(group.extents[0]?.height)
+  if (parentWidth && parentWidth > 0 && parentHeight && parentHeight > 0) {
+    anchor.parentAspect = parentWidth / parentHeight
+  }
+  const rotation = xmlNumber(group.rotation)
+  if (rotation) anchor.parentRotation = rotation / 60000
+  if (flag(group.flipHorizontal)) anchor.parentFlipX = true
+  if (flag(group.flipVertical)) anchor.parentFlipY = true
+
+  const originX = xmlNumber(group.childOffsets[0]?.x ?? group.offsets[0]?.x)
+  const originY = xmlNumber(group.childOffsets[0]?.y ?? group.offsets[0]?.y)
+  const groupWidth = xmlNumber(group.childExtents[0]?.width) || parentWidth
+  const groupHeight = xmlNumber(group.childExtents[0]?.height) || parentHeight
+  const x = xmlNumber(child?.offsets[0]?.x)
+  const y = xmlNumber(child?.offsets[0]?.y)
+  const width = xmlNumber(child?.extents[0]?.width)
+  const height = xmlNumber(child?.extents[0]?.height)
+  if (originX === undefined || originY === undefined || !groupWidth || !groupHeight || groupWidth < 0 || groupHeight < 0) return anchor
+  if (x === undefined || y === undefined || width === undefined || height === undefined || width < 0 || height < 0) return anchor
+  if (width > 0 && height > 0) anchor.childAspect = width / height
+  anchor.fractions = {
+    x: (x - originX) / groupWidth, y: (y - originY) / groupHeight,
+    width: width / groupWidth, height: height / groupHeight,
+  }
+  return anchor
 }
 
 export function vmlAnchor(text: string | null | undefined): DrawingAnchor | undefined {

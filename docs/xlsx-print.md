@@ -67,7 +67,9 @@ uses its full position on every page where it overlaps the print area. Apply the
 boxes. The host can include object extents in the printable used range it passes to `printSheetGeometry`.
 
 Shapes, groups, connectors, non-chart graphic frames and linked content carry a `source` range into the detailed
-[Drawing and chart XML](#drawing-and-chart-xml). The full geometry and grouped children are available there.
+[Drawing and chart XML](#drawing-and-chart-xml). The full geometry is available there. Groups also expose their ordered children in the compact model. Find the
+chart data of a grouped frame by its drawing ID. `readImage` loads pictures within groups. Child anchors are
+resolved through their enclosing groups when obtaining sheet bounds, including scaling, rotation and flips.
 A zero-size drawing remains in the read model and has no page rectangle when both its anchor and transform
 leave a dimension at zero. A legacy note without an explicit cell anchor can supply a rectangle through its
 VML style. Pictures placed inside cells and header/footer pictures use separate formats.

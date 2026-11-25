@@ -16,7 +16,7 @@ import { printParts } from './xlsx/print/write.js'
 export type {
   PrintHeaderFooterContext, PrintHeaderFooterRun, PrintHeaderFooterSections, PrintHeaderFooterStyle,
 } from './xlsx/print/header-footer.js'
-export type { ChartDrawing, DrawingAnchor, DrawingMarker, DrawingReadIssue, NoteDrawing, PictureDrawing, ShapeDrawing, XlsxDrawing, XlsxDrawings, XlsxMarkupSource } from './xlsx/drawings/types.js'
+export type { ChartDrawing, DrawingAnchor, DrawingMarker, DrawingReadIssue, GroupChildAnchor, GroupDrawing, NoteDrawing, PictureDrawing, ShapeDrawing, XlsxDrawing, XlsxDrawings, XlsxMarkupSource } from './xlsx/drawings/types.js'
 export type { PrintDrawingOptions, PrintDrawingProjection } from './xlsx/print/drawings.js'
 export type { PrintRectProjection } from './xlsx/print/project.js'
 export type { PrintGeometryOptions } from './xlsx/print/geometry.js'

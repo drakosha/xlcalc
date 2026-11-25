@@ -16,6 +16,35 @@ async function withPart(name: string, path: string, edit: (xml: string) => strin
   return zip.generateAsync({ type: 'uint8array' })
 }
 
+const xdr = 'http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing'
+const drawingml = 'http://schemas.openxmlformats.org/drawingml/2006/main'
+
+function transform(tag: string, x: number, y: number, width: number, height: number): string {
+  return `<${tag}><a:off x="${x}" y="${y}"/><a:ext cx="${width}" cy="${height}"/></${tag}>`
+}
+
+function group(id: number, contents: string, xfrm = ''): string {
+  return `<xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id="${id}" name="Group"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr>` +
+    '<xdr:grpSpPr>' + xfrm + '</xdr:grpSpPr>' + contents + '</xdr:grpSp>'
+}
+
+function groupTransform(offset: readonly [number, number], extent: readonly [number, number],
+  childOffset: readonly [number, number], childExtent: readonly [number, number], orientation = '',
+): string {
+  return `<a:xfrm${orientation}><a:off x="${offset[0]}" y="${offset[1]}"/><a:ext cx="${extent[0]}" cy="${extent[1]}"/>` +
+    `<a:chOff x="${childOffset[0]}" y="${childOffset[1]}"/><a:chExt cx="${childExtent[0]}" cy="${childExtent[1]}"/></a:xfrm>`
+}
+
+async function groupedDrawing(file: string, tag: 'graphicFrame' | 'pic', wrap: (child: string) => string): Promise<Uint8Array> {
+  return withPart(file, 'xl/drawings/drawing1.xml', xml => {
+    const declaration = new RegExp('<xdr:' + tag + '\\b[\\s\\S]*?</xdr:' + tag + '>').exec(xml)?.[0]
+    if (!declaration) throw new Error('Missing fixture drawing')
+    return `<xdr:wsDr xmlns:xdr="${xdr}" xmlns:a="${drawingml}"><xdr:absoluteAnchor>` +
+      '<xdr:pos x="1270000" y="635000"/><xdr:ext cx="2540000" cy="1270000"/>' +
+      wrap(declaration) + '<xdr:clientData/></xdr:absoluteAnchor></xdr:wsDr>'
+  })
+}
+
 describe('XLSX drawings', () => {
   it('returns an Excel-saved picture, its anchor and lazily read image bytes', async () => {
     const file = await readXlsxDrawings(kept('picture-values'))
@@ -28,6 +57,72 @@ describe('XLSX drawings', () => {
     expect(Array.from(image!.slice(0, 8))).toEqual([137, 80, 78, 71, 13, 10, 26, 10])
     expect(samePart).toBe(image)
     expect(await file.readImage('xl/workbook.xml')).toBeUndefined()
+  })
+
+  it('reads a chart inside nested groups and maps its local coordinates to the sheet', async () => {
+    const data = await groupedDrawing('chart-values', 'graphicFrame', child => {
+      const chart = child.replace(/<xdr:xfrm\b[^>]*(?:\/>|>[\s\S]*?<\/xdr:xfrm>)/, transform('xdr:xfrm', 11000, 7000, 10000, 10000))
+      const nested = group(9001, chart, groupTransform([60000, 45000], [100000, 50000], [1000, 2000], [40000, 20000]))
+      return group(9000, nested, groupTransform([0, 0], [200000, 100000], [10000, 20000], [200000, 100000]))
+    })
+    const [drawings, charts] = await Promise.all([readXlsxDrawings(data), readXlsxCharts(data)])
+    expect(drawings.issues).toEqual([])
+    expect(charts.issues).toEqual([])
+    expect(charts.charts).toHaveLength(1)
+    const outer = drawings.drawings[0]
+    if (outer?.kind !== 'group') throw new Error('Missing group')
+    const inner = outer.children[0]
+    if (inner?.kind !== 'group') throw new Error('Missing inner group')
+    const chart = charts.charts[0]
+    expect(inner.children).toEqual([chart.frame])
+    expect(chart.groups[0].series[0].values?.points[0].value).toBe(200)
+    expect(printDrawingBounds(chart.frame.anchor, printSheetGeometry({}))).toEqual({ x: 175, y: 87.5, width: 25, height: 25 })
+  })
+
+  it('loads a grouped picture and applies its parent rotation and flip to the bounds', async () => {
+    const data = await groupedDrawing('picture-values', 'pic', child => {
+      const picture = child.replace(/<a:xfrm\b[^>]*(?:\/>|>[\s\S]*?<\/a:xfrm>)/, transform('a:xfrm', 20000, 20000, 50000, 30000))
+      return group(9000, picture, groupTransform([0, 0], [200000, 100000], [0, 0], [200000, 100000], ' rot="5400000" flipH="1"'))
+    })
+    const { drawings, issues, readImage } = await readXlsxDrawings(data)
+    expect(issues).toEqual([])
+    const parent = drawings[0]
+    if (parent?.kind !== 'group') throw new Error('Missing group')
+    const picture = parent.children[0]
+    if (picture?.kind !== 'picture') throw new Error('Missing grouped picture')
+    expect(picture.contentType).toBe('image/png')
+    const image = await readImage(picture.part)
+    expect(Array.from(image!.slice(0, 8))).toEqual([137, 80, 78, 71, 13, 10, 26, 10])
+    const bounds = printDrawingBounds(picture.anchor, printSheetGeometry({}))
+    expect(bounds?.x).toBeCloseTo(200)
+    expect(bounds?.y).toBeCloseTo(130)
+    expect(bounds?.width).toBeCloseTo(30)
+    expect(bounds?.height).toBeCloseTo(50)
+  })
+
+  it('rotates a group member before applying nonuniform parent scaling', async () => {
+    const data = await groupedDrawing('picture-values', 'pic', child => {
+      const xfrm = transform('a:xfrm', 30000, 30000, 20000, 20000).replace('<a:xfrm>', '<a:xfrm rot="5400000">')
+      const picture = child.replace(/<a:xfrm\b[^>]*(?:\/>|>[\s\S]*?<\/a:xfrm>)/, xfrm)
+      return group(9000, picture, groupTransform([0, 0], [200000, 100000], [0, 0], [100000, 100000]))
+    })
+    const { drawings } = await readXlsxDrawings(data)
+    const parent = drawings[0]
+    if (parent?.kind !== 'group') throw new Error('Missing group')
+    const geometry = printSheetGeometry({}, { usedRange: 'A1:Z40' })
+    const { pages } = layoutPrintPages({ sheet: parent.sheet, areas: ['A1:Z40'] }, geometry, { width: 800, height: 600 })
+    const [projection] = projectPrintDrawings(parent.children, pages[0], geometry)
+    expect(projection.regions[0].source.width).toBeCloseTo(40)
+    expect(projection.regions[0].source.height).toBeCloseTo(20)
+  })
+
+  it('retains a chart inside a group without inventing missing coordinates', async () => {
+    const data = await groupedDrawing('chart-values', 'graphicFrame', child => group(9000, child))
+    const { charts, issues } = await readXlsxCharts(data)
+    expect(issues).toEqual([])
+    expect(charts).toHaveLength(1)
+    expect(charts[0].frame.anchor.kind).toBe('groupChild')
+    expect(printDrawingBounds(charts[0].frame.anchor, printSheetGeometry({}))).toBeUndefined()
   })
 
   it('keeps spreadsheet shapes, groups, connectors and linked content at their source ranges', async () => {
