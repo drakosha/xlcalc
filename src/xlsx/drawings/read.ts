@@ -13,6 +13,8 @@ const strictDrawingNamespace = 'http://purl.oclc.org/ooxml/drawingml/spreadsheet
 
 const compatibilityNamespace = 'http://schemas.openxmlformats.org/markup-compatibility/2006'
 const chartExNamespace = 'http://schemas.microsoft.com/office/drawing/2014/chartex'
+// Excel gates this frame on the 2015 namespace even when its reference and part use the base vocabulary.
+const chartEx2015Namespace = 'http://schemas.microsoft.com/office/drawing/2015/9/8/chartex'
 
 function drawingChildren(xml: DrawingXml, node: DrawingXmlNode): readonly DrawingXmlNode[] {
   return xml.children(node).flatMap(child => {
@@ -20,10 +22,10 @@ function drawingChildren(xml: DrawingXml, node: DrawingXmlNode): readonly Drawin
     const branches = xml.children(child).filter(branch => branch.ns === compatibilityNamespace)
     const branch = branches.find(branch => {
       if (branch.local !== 'Choice') return false
-      const requires = branch.attributes.Requires?.trim()
+      const requires = xml.attribute(branch, '', 'Requires')?.trim()
       return requires && requires.split(/\s+/).every(prefix => {
         const ns = branch.namespaces.get(prefix)
-        return ns === chartExNamespace || (ns !== undefined && isDrawingNamespace(ns))
+        return ns === chartExNamespace || ns === chartEx2015Namespace || (ns !== undefined && isDrawingNamespace(ns))
       })
     }) ?? branches.find(branch => branch.local === 'Fallback')
     return branch ? drawingChildren(xml, branch) : []

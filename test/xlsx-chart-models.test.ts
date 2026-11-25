@@ -10,19 +10,27 @@ const DRAWING_PART = 'xl/drawings/drawing1.xml'
 const DRAWING_RELS = 'xl/drawings/_rels/drawing1.xml.rels'
 const CHART = 'http://schemas.openxmlformats.org/drawingml/2006/chart'
 const CHART_EX = 'http://schemas.microsoft.com/office/drawing/2014/chartex'
+const CHART_EX_2015 = 'http://schemas.microsoft.com/office/drawing/2015/9/8/chartex'
 const REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
 const MC = 'http://schemas.openxmlformats.org/markup-compatibility/2006'
 
-async function chartFile(chart: string, extended?: string): Promise<Uint8Array> {
+async function chartFile(chart: string, extended?: string, choiceNamespace?: string): Promise<Uint8Array> {
   const data = readFileSync(new URL('./excel/keep/open/chart-values.xlsx', import.meta.url))
   const zip = await JSZip.loadAsync(data)
   zip.file(CHART_PART, chart)
   if (extended !== undefined) {
     const drawing = await zip.file(DRAWING_PART)!.async('string')
     const relationships = await zip.file(DRAWING_RELS)!.async('string')
-    zip.file(DRAWING_PART, drawing.replace(/(<c:chart [^>]*\/>)/,
-      `<mc:AlternateContent xmlns:mc="${MC}" xmlns:cx="${CHART_EX}" xmlns:r="${REL}">` +
-      '<mc:Choice Requires="cx"><cx:chart r:id="chartEx"/></mc:Choice><mc:Fallback>$1</mc:Fallback></mc:AlternateContent>'))
+    const reference = /<c:chart [^>]*\/>/
+    const chartEx = '<cx:chart r:id="chartEx"/>'
+    const alternate = `<mc:AlternateContent xmlns:mc="${MC}" xmlns:cx="${CHART_EX}" xmlns:r="${REL}"`
+    const content = choiceNamespace === undefined
+      ? drawing.replace(reference, original => alternate +
+        `><mc:Choice Requires="cx">${chartEx}</mc:Choice><mc:Fallback>${original}</mc:Fallback></mc:AlternateContent>`)
+      : drawing.replace(/<xdr:graphicFrame\b[\s\S]*?<\/xdr:graphicFrame>/, frame => alternate +
+        ` xmlns:required="${choiceNamespace}"><mc:Choice Requires="required">${frame.replace(reference, chartEx)}</mc:Choice>` +
+        `<mc:Fallback>${frame}</mc:Fallback></mc:AlternateContent>`)
+    zip.file(DRAWING_PART, content)
     zip.file(DRAWING_RELS, relationships.replace('</Relationships>',
       '<Relationship Id="chartEx" Type="http://schemas.microsoft.com/office/2014/relationships/chartEx" Target="../charts/chartEx1.xml"/></Relationships>'))
     zip.file('xl/charts/chartEx1.xml', extended)
@@ -69,6 +77,22 @@ it('selects a ChartEx frame over its classic fallback and joins series to dimens
   expect(chart.axes).toMatchObject([{ kind: 'value', id: '6', min: -400, max: 3 }])
   const live = resolveChartData(chart, { getValues: () => [[123]] })
   expect(live.groups[0].series[0].values?.points).toEqual([{ index: 0, value: 123 }])
+})
+
+it.each([
+  [CHART_EX_2015, 'xl/charts/chartEx1.xml', 'waterfall'],
+  ['urn:fixture:unsupported-chartex', CHART_PART, 'bar'],
+])('selects the correct anchor branch for the namespace %s', async (namespace, expectedPart, expectedType) => {
+  const classic = `<c:chartSpace xmlns:c="${CHART}"><c:chart><c:plotArea><c:barChart/></c:plotArea></c:chart></c:chartSpace>`
+  const extended = `<cx:chartSpace xmlns:cx="${CHART_EX}"><cx:chart><cx:plotArea><cx:plotAreaRegion>` +
+    '<cx:series layoutId="waterfall"/></cx:plotAreaRegion></cx:plotArea></cx:chart></cx:chartSpace>'
+  const data = await chartFile(classic, extended, namespace)
+  const [{ charts, issues }, { drawings }] = await Promise.all([readXlsxCharts(data), readXlsxDrawings(data)])
+  expect(issues).toEqual([])
+  expect(charts).toHaveLength(1)
+  expect(charts[0].frame.part).toBe(expectedPart)
+  expect(charts[0].frame).toEqual(drawings[0])
+  expect(charts[0].groups[0].type).toBe(expectedType)
 })
 
 function find(node: MarkupElement<XlsxMarkupSource>, local: string): MarkupElement<XlsxMarkupSource> {
