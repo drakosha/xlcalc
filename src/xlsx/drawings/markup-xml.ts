@@ -1,4 +1,4 @@
-import type { MarkupLexicalAttribute, MarkupXmlAccess } from 'ooxml-core/drawingml'
+import type { MarkupLexicalAttribute, MarkupXmlAccess } from '@oxset/ooxml/drawingml'
 import { decodeXml, decodeXmlText } from '../xml/text.js'
 import type { DrawingXml, DrawingXmlNode } from './xml.js'
 

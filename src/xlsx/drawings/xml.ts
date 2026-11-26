@@ -1,4 +1,4 @@
-import type { XmlAccess } from 'ooxml-core/drawingml'
+import type { XmlAccess } from '@oxset/ooxml/drawingml'
 import { attrsOf, childrenOf, rootOf, type Placed } from '../keep/xml.js'
 import { ownEntry } from '../xml/scan.js'
 import { decodeXml, decodeXmlText, readText } from '../xml/text.js'

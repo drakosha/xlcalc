@@ -1,4 +1,4 @@
-import { readDrawingMarkup, type MarkupElement } from 'ooxml-core/drawingml'
+import { readDrawingMarkup, type MarkupElement } from '@oxset/ooxml/drawingml'
 import { relsOf, type Rel } from '../read/package.js'
 import type { ReadXlsxOptions } from '../types.js'
 import { markupXml } from './markup-xml.js'

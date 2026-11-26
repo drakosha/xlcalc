@@ -1,4 +1,4 @@
-import type { ChartDashboard, ClassicChartPresentation } from 'ooxml-core/chartml'
+import type { ChartDashboard, ClassicChartPresentation } from '@oxset/ooxml/chartml'
 import type { CellValue } from '../../contract.js'
 import type { ChartDrawing, DrawingReadIssue } from '../drawings/types.js'
 

@@ -1,4 +1,4 @@
-import type { ChartPoint as SavedPoint, PlotDataRole, PlotDataSource } from 'ooxml-core/chartml'
+import type { ChartPoint as SavedPoint, PlotDataRole, PlotDataSource } from '@oxset/ooxml/chartml'
 import type { CellValue } from '../../contract.js'
 import { ERROR_CODE } from '../../syntax/errors.js'
 import { xmlNumber } from '../drawings/anchors.js'

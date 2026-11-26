@@ -1,3 +1,4 @@
+import type { ShapeAppearance } from '@oxset/ooxml/drawingml'
 import type { PrintRect, PrintSize } from '../print/types.js'
 
 /** One-based worksheet lines, with offsets in points from the upper-left corner of the cell. */
@@ -53,6 +54,7 @@ export interface PictureDrawing extends DrawingFrame {
   flipY?: boolean
   /** Fractions trimmed from each edge of the original image. */
   crop?: { left: number; top: number; right: number; bottom: number }
+  appearance?: ShapeAppearance<XlsxMarkupSource>
 }
 
 /** A note's box from the VML drawing; its text is the cell's `note`. */
@@ -89,6 +91,7 @@ interface DrawingShape extends DrawingFrame {
   flipY?: boolean
   graphicDataUri?: string
   relationshipId?: string
+  appearance?: ShapeAppearance<XlsxMarkupSource>
 }
 
 /** An anchored DrawingML object and its location in the detailed drawing markup. */

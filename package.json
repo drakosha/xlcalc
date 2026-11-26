@@ -178,6 +178,6 @@
     "fsevents@2.3.3": true
   },
   "dependencies": {
-    "ooxml-core": "npm:@mike/ooxml-core@0.2.0"
+    "@oxset/ooxml": "0.3.0"
   }
 }

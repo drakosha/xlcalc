@@ -1,4 +1,4 @@
-import type { DrawingTransform } from 'ooxml-core/drawingml'
+import type { DrawingTransform } from '@oxset/ooxml/drawingml'
 import { MAX_COLS, MAX_ROWS } from '../../model.js'
 import { attrsOf, childrenOf, type Placed } from '../keep/xml.js'
 import { element, flag } from '../xml/scan.js'

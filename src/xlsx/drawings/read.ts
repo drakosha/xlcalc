@@ -1,4 +1,4 @@
-import { isChartReference, isDrawingNamespace, readPictureFill, readTransform, relationshipId, type DrawingPercentage, type DrawingTransform } from 'ooxml-core/drawingml'
+import { isChartReference, isDrawingNamespace, readPictureFill, readShapeAppearance, readTransform, relationshipId, type DrawingPercentage, type DrawingTransform } from '@oxset/ooxml/drawingml'
 import { formatAddress, MAX_COLS, MAX_ROWS } from '../../model.js'
 import type { ReadXlsxOptions } from '../types.js'
 import { attributes, element, elements, flag, ownEntry } from '../xml/scan.js'
@@ -64,6 +64,8 @@ export function frames(part: DrawingPart, issues: DrawingReadIssue[], onlyCharts
   if (!access) return []
   const root = access.root
   if (root.ns !== drawingNamespace && root.ns !== strictDrawingNamespace) return []
+  const appearanceXml = { ...access, children: (node: DrawingXmlNode) => drawingChildren(access, node) }
+  const sourceOf = (node: DrawingXmlNode) => ({ part: part.part, start: node.start, end: node.end })
   const hostNode = (node: DrawingXmlNode) => node.ns === root.ns
   const drawings: Exclude<XlsxDrawing, NoteDrawing>[] = []
   const charts: ChartDrawing[] = []
@@ -107,14 +109,18 @@ export function frames(part: DrawingPart, issues: DrawingReadIssue[], onlyCharts
       ...(flag(transform?.flipVertical) ? { flipY: true } : {}),
     }
     const alternativeText = descr === undefined ? {} : { alt: decodeXml(descr) }
-    const source = { part: part.part, start: object.start, end: object.end }
+    const source = sourceOf(object)
+    const appearance = onlyCharts || kind === 'chart' ? undefined : readShapeAppearance(
+      appearanceXml, shape ? appearanceXml.children(shape) : [], properties.filter(node => node.local === 'style'), sourceOf,
+    )
+    const appearanceFields = appearance ? { appearance } : {}
     if (kind === 'group') {
       const members = drawingChildren(access, object).filter(isObject)
       const children = members.flatMap((member, index) => {
         const drawing = readObject(member, id + '#' + index, frame, child => groupChildAnchor(anchor, transform, child))
         return drawing ? [drawing] : []
       })
-      return { ...frame, kind, source, children, ...orientation, ...alternativeText }
+      return { ...frame, kind, source, children, ...orientation, ...alternativeText, ...appearanceFields }
     }
     if (kind !== 'picture' && kind !== 'chart') {
       const graphic = kind === 'graphicFrame' ? access.children(object)
@@ -124,7 +130,7 @@ export function frames(part: DrawingPart, issues: DrawingReadIssue[], onlyCharts
       const graphicDataUri = graphicData && access.attribute(graphicData, '', 'uri')
       const id = kind === 'contentPart' ? relationshipId(access, object, 'id') : undefined
       return {
-        ...frame, kind, source, ...orientation, ...alternativeText,
+        ...frame, kind, source, ...orientation, ...alternativeText, ...appearanceFields,
         ...(graphicDataUri !== undefined && { graphicDataUri }),
         ...(id !== undefined && { relationshipId: id }),
       }
@@ -147,7 +153,7 @@ export function frames(part: DrawingPart, issues: DrawingReadIssue[], onlyCharts
     const crop = picture?.rectangles[0]
     const hasCrop = crop && (crop.left || crop.top || crop.right || crop.bottom)
     return {
-      ...frame, kind: 'picture', part: rel.target, ...orientation, ...alternativeText,
+      ...frame, kind: 'picture', part: rel.target, ...orientation, ...alternativeText, ...appearanceFields,
       ...(hasCrop ? { crop: {
         left: cropFraction(crop.left), top: cropFraction(crop.top),
         right: cropFraction(crop.right), bottom: cropFraction(crop.bottom),

@@ -1,7 +1,7 @@
 /** ChartML types, axes, styles, and data references with their saved caches. */
-import { classicPlotSources, isChartNamespace, readClassicChart, type PlotDataRole } from 'ooxml-core/chartml'
-import type { ChartAxis as ParsedAxis, ChartGroupKind, ChartGroup as ParsedGroup, ChartSeries as ParsedSeries, ChartText } from 'ooxml-core/chartml'
-import { isDrawingNamespace, readSolidFill, rgbHex } from 'ooxml-core/drawingml'
+import { classicPlotSources, isChartNamespace, readClassicChart, type PlotDataRole } from '@oxset/ooxml/chartml'
+import type { ChartAxis as ParsedAxis, ChartGroupKind, ChartGroup as ParsedGroup, ChartSeries as ParsedSeries, ChartText } from '@oxset/ooxml/chartml'
+import { isDrawingNamespace, readSolidFill, rgbHex } from '@oxset/ooxml/drawingml'
 import { xmlNumber } from '../drawings/anchors.js'
 import { drawingParts, drawingTheme, openDrawingPackage } from '../drawings/package.js'
 import { frames } from '../drawings/read.js'

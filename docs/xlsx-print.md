@@ -70,6 +70,7 @@ Shapes, groups, connectors, non-chart graphic frames and linked content carry a 
 [Drawing and chart XML](#drawing-and-chart-xml). The full geometry is available there. Groups also expose their ordered children in the compact model. Find the
 chart data of a grouped frame by its drawing ID. `readImage` loads pictures within groups. Child anchors are
 resolved through their enclosing groups when obtaining sheet bounds, including scaling, rotation and flips.
+The optional `appearance` property exposes saved fills, outlines and references to the theme's fill and line styles.
 A zero-size drawing remains in the read model and has no page rectangle when both its anchor and transform
 leave a dimension at zero. A legacy note without an explicit cell anchor can supply a rectangle through its
 VML style. Pictures placed inside cells and header/footer pictures use separate formats.

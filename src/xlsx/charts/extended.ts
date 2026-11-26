@@ -1,4 +1,4 @@
-import { extendedDashboards, extendedDatasets, extendedSeriesSources, readExtendedChart, type ChartContext, type ExtendedChartText, type PlotDataRole } from 'ooxml-core/chartml'
+import { extendedDashboards, extendedDatasets, extendedSeriesSources, readExtendedChart, type ChartContext, type ExtendedChartText, type PlotDataRole } from '@oxset/ooxml/chartml'
 import type { ChartDrawing } from '../drawings/types.js'
 import type { DrawingXml, DrawingXmlNode } from '../drawings/xml.js'
 import { flag, ownEntry } from '../xml/scan.js'

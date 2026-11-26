@@ -134,11 +134,13 @@ describe('XLSX drawings', () => {
     const anchor = (content: string, printable = true) => '<xdr:oneCellAnchor>' + from +
       '<xdr:ext cx="127000" cy="254000"/>' + content + `<xdr:clientData fPrintsWithSheet="${Number(printable)}"/></xdr:oneCellAnchor>`
     const shape = '<xdr:sp><xdr:nvSpPr><xdr:cNvPr id="1" name="Shape"/><xdr:cNvSpPr/></xdr:nvSpPr>' +
-      '<xdr:spPr><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:sp>'
+      '<xdr:spPr><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>' +
+      '<a:pattFill prst="pct50"><a:fgClr><a:srgbClr val="123456"/></a:fgClr></a:pattFill></xdr:spPr></xdr:sp>'
     const group = '<xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id="2" name="Group"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr>' +
       '<xdr:grpSpPr/>' + shape + '</xdr:grpSp>'
     const connector = '<xdr:cxnSp><xdr:nvCxnSpPr><xdr:cNvPr id="3" name="Line"/><xdr:cNvCxnSpPr/></xdr:nvCxnSpPr>' +
-      '<xdr:spPr><a:xfrm rot="5400000"/><a:prstGeom prst="line"><a:avLst/></a:prstGeom></xdr:spPr></xdr:cxnSp>'
+      '<xdr:spPr><a:xfrm rot="5400000"/><a:prstGeom prst="line"><a:avLst/></a:prstGeom>' +
+      '<a:ln w="25400"><a:prstDash val="dash"/><a:tailEnd type="arrow"/></a:ln></xdr:spPr></xdr:cxnSp>'
     const graphic = '<xdr:graphicFrame><xdr:nvGraphicFramePr><xdr:cNvPr id="4" name="Diagram"/><xdr:cNvGraphicFramePr/>' +
       '</xdr:nvGraphicFramePr><xdr:xfrm/><a:graphic><a:graphicData uri="urn:test:diagram"/></a:graphic></xdr:graphicFrame>'
     const content = '<xdr:contentPart r:id="embedded"/>'
@@ -150,10 +152,13 @@ describe('XLSX drawings', () => {
     ])
     expect(issues).toEqual([])
     expect(charts).toEqual({ charts: [], issues: [] })
+    const fill = { kind: 'pattern', preset: 'pct50', foreground: { kind: 'srgbClr', value: '123456' } }
     expect(drawings).toMatchObject([
-      { kind: 'shape', name: 'Shape' },
-      { kind: 'group', name: 'Group' },
-      { kind: 'connector', name: 'Line', rotation: 90, printable: false },
+      { kind: 'shape', name: 'Shape', appearance: { fills: [fill] } },
+      { kind: 'group', name: 'Group', children: [{ appearance: { fills: [fill] } }] },
+      { kind: 'connector', name: 'Line', rotation: 90, printable: false, appearance: {
+        lines: [{ width: '25400', dashes: [{ kind: 'preset', value: 'dash' }], ends: [{ end: 'tail', kind: 'arrow' }] }],
+      } },
       { kind: 'graphicFrame', name: 'Diagram', graphicDataUri: 'urn:test:diagram' },
       { kind: 'contentPart', relationshipId: 'embedded' },
     ])
