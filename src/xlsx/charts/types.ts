@@ -1,3 +1,4 @@
+import type { ChartDashboard, ClassicChartPresentation } from '@oxset/ooxml/chartml'
 import type { CellValue } from '../../contract.js'
 import type { ChartDrawing, DrawingReadIssue } from '../drawings/types.js'
 
@@ -32,18 +33,35 @@ export interface ChartSeries {
   values?: ChartSource
   x?: ChartSource
   y?: ChartSource
+  size?: ChartSource
+  color?: ChartSource
+  entityId?: ChartSource
+  errorPlus?: ChartSource
+  errorMinus?: ChartSource
+  hidden?: boolean
   style?: ChartStyle
   marker?: { symbol?: string; size?: number }
 }
 
-/** A group of series of one chart type over a pair of axes. */
+/** The chart families declared by the classic ChartML plot area. */
+export type ClassicChartFamily = 'area' | 'area3D' | 'bar' | 'bar3D' | 'bubble' | 'doughnut' |
+  'line' | 'line3D' | 'ofPie' | 'pie' | 'pie3D' | 'radar' | 'scatter' | 'stock' | 'surface' | 'surface3D'
+
+/** The series layouts declared by ChartEx, including an open category for extension layouts. */
+export type ChartExFamily = 'boxWhisker' | 'clusteredColumn' | 'funnel' | 'paretoLine' |
+  'regionMap' | 'sunburst' | 'treemap' | 'waterfall' | 'extended'
+
+/** A group of series of one chart type, with the axes referenced by the file. */
 export interface ChartGroup {
-  type: 'bar' | 'line' | 'area' | 'pie' | 'doughnut' | 'scatter'
+  type: ClassicChartFamily | ChartExFamily
+  layout?: string
   axes: string[]
   series: ChartSeries[]
   direction?: string
   grouping?: string
   scatterStyle?: string
+  radarStyle?: string
+  ofPieType?: string
   gapWidth?: number
   holeSize?: number
 }
@@ -65,9 +83,14 @@ export interface ChartAxis {
   majorGridlines: boolean
 }
 
-/** A chart read from ChartML, joined to its frame from `readXlsxDrawings` by `frame.id`. */
+/** A chart read from ChartML or ChartEx, joined to its frame from `readXlsxDrawings` by `frame.id`. */
 export interface XlsxChart {
   frame: ChartDrawing
+  format?: 'extended'
+  /** Saved layout, legend and 3-D settings of a classic ChartML chart. */
+  presentation?: ClassicChartPresentation
+  /** ChartEx dashboard declarations with their saved workbook bindings. */
+  dashboards?: readonly ChartDashboard<ChartSource>[]
   title?: ChartSource
   legend?: { position?: string; overlay: boolean }
   groups: ChartGroup[]

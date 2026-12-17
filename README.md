@@ -55,7 +55,7 @@ How each rule was checked: [Development](docs/development.md#how-the-rules-were-
 
 ## What to import
 
-ESM with TypeScript types, no dependencies. From CommonJS use `await import('xlcalc')`, or `require()` on Node 20.19+ and 22.12+.
+ESM with TypeScript types. The drawing and chart readers use the shared `@oxset/ooxml` package. From CommonJS use `await import('xlcalc')`, or `require()` on Node 20.19+ and 22.12+.
 
 A bundle includes only the entry points it imports. Sizes are for the browser, bundled with esbuild and minified (25.11.2026, 0.91.0 for the main entry points, xlsx and xls; the worker's as of 0.71.0), gzipped in brackets; `test/bundle-size.test.ts` keeps `compute` under 417 KB.
 
@@ -68,8 +68,9 @@ A bundle includes only the entry points it imports. Sizes are for the browser, b
 | `xlcalc/core` | the same API without five groups of rarely used functions, which `registerFunctions` loads from `xlcalc/functions` ([Groups of functions](docs/function-groups.md)) | `compute` 344 KB (130), all 741 KB (274) |
 | `xlcalc/functions` | the groups: `engineering`, `finance`, `lambda`, `statistics`, `xml`, `allFunctions` | 102 KB (41) |
 | `xlcalc/xlsx` | `readXlsx`, `writeXlsx`, `fromLegacy` | 362 KB (135) |
-| `xlcalc/xlsx/print` | lay out worksheet pages and drawings ([Worksheet printing](docs/xlsx-print.md)) | 56 KB (23) |
-| `xlcalc/xlsx/charts` | read chart data and resolve series against a session ([Chart data](docs/xlsx-print.md#chart-data)) | 47 KB (18) |
+| `xlcalc/xlsx/print` | lay out worksheet pages and drawings ([Worksheet printing](docs/xlsx-print.md)) | 67 KB (26) |
+| `xlcalc/xlsx/charts` | read chart data and resolve series against a session ([Chart data](docs/xlsx-print.md#chart-data)) | 68 KB (26) |
+| `xlcalc/xlsx/drawingml` | read typed drawing and chart declarations with source offsets ([Drawing and chart XML](docs/xlsx-print.md#drawing-and-chart-xml)) | 441 KB (68) |
 | `xlcalc/xlsx/keep` | `openKept`, `writeKept`, `inspectKept`: a workbook written over the file it was read from, keeping its charts, pictures and everything else the workbook does not hold ([Writing over the original file](docs/xlsx-keep.md)) | 458 KB (171) |
 | `xlcalc/xls` | `readXls` reads legacy Excel workbooks, saved values and issues ([Reading xls](docs/xlsx.md#reading-xls)) | 386 KB (144) |
 | `xlcalc/xls/connections` | `readXlsWithConnections` also reads saved connection and OLAP definitions ([Reading XLS connections](docs/xlsx.md#reading-xls-connections)) | 392 KB (147) |

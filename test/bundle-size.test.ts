@@ -45,6 +45,7 @@ describe('bundle size', () => {
     expect(printing.bytes).toBeLessThan(60 * 1024)
     expect(printing.used).toEqual(expect.arrayContaining([expect.stringMatching(layout)]))
     expect(printing.used.filter((file) => read.test(file))).toEqual([])
+    expect(printing.used.some(file => file.includes('node_modules/@oxset/ooxml/dist/drawingml/'))).toBe(true)
     for (const entry of ['xlsx.js', 'xlsx-keep.js', 'xls.js', 'xlsb.js']) {
       const { used } = await minified('export * from ' + lib(entry))
       expect(used, entry).toEqual(expect.arrayContaining([expect.stringMatching(read)]))
@@ -60,10 +61,25 @@ describe('bundle size', () => {
     expect(charts.used.filter(isChart)).toEqual(expect.arrayContaining([
       expect.stringMatching(/\/charts\/read\./), expect.stringMatching(/\/charts\/values\./),
     ]))
+    const sharedChart = (file: string) => file.includes('node_modules/@oxset/ooxml/dist/chartml/')
+    expect(charts.used.some(sharedChart)).toBe(true)
     expect(charts.used.filter((file) => /\/(?:engine|session|evaluate|compile)\.(?:ts|js)$/.test(file))).toEqual([])
-    for (const entry of ['index.js', 'core.js', 'xlsx.js', 'xlsx-keep.js', 'xlsx-print.js', 'xlsb.js']) {
+    const printing = await minified('export * from ' + lib('xlsx-print.js'))
+    expect(printing.used.filter(isChart)).toEqual([])
+    expect(printing.used.some(sharedChart)).toBe(false)
+    for (const entry of ['index.js', 'core.js', 'xlsx.js', 'xlsx-keep.js', 'xls.js', 'xlsb.js']) {
       const { used } = await minified('export * from ' + lib(entry))
       expect(used.filter(isChart), entry).toEqual([])
+      expect(used.filter(file => file.includes('node_modules/@oxset/ooxml/')), entry).toEqual([])
+    }
+  }, 60_000)
+
+  it('loads the authoritative markup tables through the drawingml entry only', async () => {
+    const hasSchema = (inputs: string[]) => inputs.some(file => file.includes('node_modules/@oxset/ooxml/dist/markup/schema-data.'))
+    expect(hasSchema((await minified('export * from ' + lib('xlsx-drawingml.js'))).used)).toBe(true)
+    for (const entry of ['xlsx-charts.js', 'xlsx-print.js']) {
+      const { used } = await minified('export * from ' + lib(entry))
+      expect(hasSchema(used), entry).toBe(false)
     }
   }, 60_000)
 

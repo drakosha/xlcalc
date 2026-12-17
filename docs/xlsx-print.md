@@ -37,8 +37,8 @@ range when it supplies geometry for them.
 
 ## Pictures and note boxes
 
-`readXlsxDrawings(bytes, options?)` reads the file's drawing anchors, embedded picture references, note boxes and
-chart frames. Join a note box to the corresponding `sheet.cells[cell].note` for its text. The box describes its
+`readXlsxDrawings(bytes, options?)` reads anchored drawings, including shapes, groups, connectors, graphic frames,
+linked content, embedded pictures, note boxes and chart frames. Join a note box to the corresponding `sheet.cells[cell].note` for its text. The box describes its
 position, visibility and saved fill and stroke. A component can use `printDrawingBounds(anchor, geometry)` for the
 sheet coordinates, including for on-screen display. `readImage(part)` loads the bytes of a reported picture on demand
 and shares them across calls. A picture also carries its saved crop, rotation and flips when set.
@@ -46,26 +46,44 @@ and shares them across calls. A picture also carries its saved crop, rotation an
 `projectPrintDrawings(drawings, page, geometry, { setup, device })` projects one sheet's objects in drawing order.
 For a page returned by `layoutPrintWorkbook`, it selects the page's sheet from the supplied drawings. Pass the
 matching `settings.setup` and `target.deviceGeometry`. Each result has the full box in sheet points and its projected
-regions. Pictures and chart frames are clipped to the printed regions. A shown note box in `asDisplayed` mode
+regions. Anchored DrawingML objects are clipped to the printed regions. A shown note box in `asDisplayed` mode
 uses its full position on every page where it overlaps the print area. Apply the paper clip when rendering those
 boxes. The host can include object extents in the printable used range it passes to `printSheetGeometry`.
 
-Current object coverage includes embedded pictures anchored over the grid, VML note boxes and chart frames.
-Pictures placed inside cells, header/footer pictures and general DrawingML shapes use additional formats.
+Shapes, groups, connectors, non-chart graphic frames and linked content carry a `source` range into the detailed
+[Drawing and chart XML](#drawing-and-chart-xml). The full geometry is available there. Groups also expose their ordered children in the compact model. Find the
+chart data of a grouped frame by its drawing ID. `readImage` loads pictures within groups. Child anchors are
+resolved through their enclosing groups when obtaining sheet bounds, including scaling, rotation and flips.
+The optional `appearance` property exposes saved fills, outlines and references to the theme's fill and line styles.
+A zero-size drawing remains in the read model and has no page rectangle when both its anchor and transform
+leave a dimension at zero. A legacy note without an explicit cell anchor can supply a rectangle through its
+VML style. Pictures placed inside cells and header/footer pictures use separate formats.
 
 ## Chart data
 
 `xlcalc/xlsx/charts` is a separate entry for hosts that display or print charts. A chart frame from
-`readXlsxDrawings` identifies the source part and anchor. `readXlsxCharts(bytes, options?)` reads the corresponding
-ChartML and returns frames with their groups, series, axes, cached points and basic fill and line styles. Match
-a chart to a drawing by `frame.id`. It reads bar and column, line, area, pie, doughnut and scatter groups, including
-combinations of these groups. Chart sheets are identified as `frame.sheetKind: 'chartsheet'`. The worksheet
-paginator lays out objects over worksheet grids.
+`readXlsxDrawings` identifies the source part and anchor. `readXlsxCharts(bytes, options?)` reads classic ChartML and ChartEx
+and returns groups, series, axes, cached points and basic styles. It reads all 16 classic chart families, including
+combined plots. In ChartEx it connects series to saved dimensions and axes, and uses the ChartEx relationship when
+the frame also carries a classic fallback. Match a chart to a drawing by `frame.id`. Chart sheets have
+`frame.sheetKind: 'chartsheet'`. The worksheet paginator lays out objects over worksheet grids.
 
 Pass a current session to `resolveChartData(chart, session)` to read ordinary worksheet ranges from that state.
 Pass a reader with `getValues` and `resolve(reference, sheet)` to supply results for other reference forms, such as
 defined names. Unresolved sources and hierarchical category levels keep the file's saved data. The component
 draws the chart using the model, including the axis IDs, sparse point indexes and visible-cells setting.
+
+ChartEx dashboards expose their entrypoint, artifact declarations and data bindings through `chart.dashboards`.
+`resolveChartData` updates supported dashboard bindings from the workbook while preserving the saved chart.
+Classic ChartML charts expose saved manual layout, legend overrides, data-table flags and 3-D settings in
+`chart.presentation`.
+
+## Drawing and chart XML
+
+Use `readXlsxDrawingMarkup(bytes, options?)` from `xlcalc/xlsx/drawingml` when you need the full declaration tree.
+It returns drawing parts and related chart, theme and style parts with their source text, relationships and typed
+values. Source offsets refer to the returned text. Element order and unknown extensions are retained. Use this
+model for geometry, effects, detailed label and axis options and other properties beyond the compact chart API.
 
 ## Print several sheets
 

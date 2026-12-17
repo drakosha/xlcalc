@@ -14,6 +14,7 @@ examples are the [README](../README.md) and the other files of `docs/`. This fil
 - [`xlcalc/xlsx/keep`](#xlcalcxlsxkeep)
 - [`xlcalc/xlsx/print`](#xlcalcxlsxprint)
 - [`xlcalc/xlsx/charts`](#xlcalcxlsxcharts)
+- [`xlcalc/xlsx/drawingml`](#xlcalcxlsxdrawingml)
 - [`xlcalc/xls`](#xlcalcxls)
 - [`xlcalc/xls/connections`](#xlcalcxlsconnections)
 - [`xlcalc/xlsb`](#xlcalcxlsb)
@@ -1210,8 +1211,8 @@ Map the intersections of a rectangle with a page's sheet regions. The renderer a
 function readXlsxDrawings(data: ArrayBuffer | Uint8Array<ArrayBufferLike>, opts?: ReadXlsxOptions): Promise<XlsxDrawings>
 ```
 
-Reads a file's drawings with their anchors: pictures over the grid (bytes on demand by `readImage`), note boxes and
-chart frames. A note box's text is its cell's `note`.
+Reads a file's anchored drawing objects, note boxes and chart frames. Picture bytes are available through
+`readImage`. Other DrawingML objects include their location in [`readXlsxDrawingMarkup`](#xlcalcxlsxdrawingml-readxlsxdrawingmarkup). A note box's text is its cell's `note`.
 
 ## xlcalc/xlsx/charts
 
@@ -1223,7 +1224,7 @@ Types: see [Types](#types).
 function readXlsxCharts(data: ArrayBuffer | Uint8Array<ArrayBufferLike>, opts?: ReadXlsxOptions): Promise<XlsxCharts>
 ```
 
-Reads a file's charts: groups, series, axes, cached points and basic fills and lines, matched to the frames of
+Reads classic ChartML and ChartEx charts with groups, series, axes, cached points and basic fills and lines, matched to the frames of
 [`readXlsxDrawings`](#xlcalcxlsxprint-readxlsxdrawings) by `frame.id`.
 
 ### <a id="xlcalcxlsxcharts-resolvechartdata"></a>`resolveChartData`
@@ -1233,6 +1234,18 @@ function resolveChartData(chart: XlsxChart, reader: ChartValueReader): XlsxChart
 ```
 
 Return fresh chart data using current workbook values wherever a source can be resolved.
+
+## xlcalc/xlsx/drawingml
+
+Types: see [Types](#types).
+
+### <a id="xlcalcxlsxdrawingml-readxlsxdrawingmarkup"></a>`readXlsxDrawingMarkup`
+
+```ts
+function readXlsxDrawingMarkup(data: ArrayBuffer | Uint8Array<ArrayBufferLike>, opts?: ReadXlsxOptions): Promise<XlsxDrawingMarkup>
+```
+
+Read the drawing, theme, chart and related XML parts reachable in the workbook package.
 
 ## xlcalc/xls
 
@@ -2563,6 +2576,44 @@ interface ChartAxis {
 }
 ```
 
+### `ChartDashboard`
+
+A ChartEx dashboard declaration and its named inputs and artifacts.
+
+```ts
+interface ChartDashboard<Data = never> {
+    readonly entrypoint?: string;
+    readonly bindings: readonly ChartDashboardBinding<Data>[];
+    readonly artifacts: readonly ChartDashboardArtifact[];
+}
+```
+
+### `ChartDashboardArtifact`
+
+A resource declared by a ChartEx dashboard. Inline content is stored as text.
+
+```ts
+interface ChartDashboardArtifact {
+    readonly name?: string;
+    readonly type?: string;
+    readonly relationshipId?: string;
+    readonly content: string;
+}
+```
+
+### `ChartDashboardBinding`
+
+A dashboard name bound to a dimension in a saved ChartEx dataset.
+
+```ts
+interface ChartDashboardBinding<Data> {
+    readonly name?: string;
+    readonly dataId?: number;
+    readonly dimensionType?: string;
+    readonly data?: Data;
+}
+```
+
 ### `ChartDrawing`
 
 A chart frame, its ChartML part read by [`readXlsxCharts`](#xlcalcxlsxcharts-readxlsxcharts).
@@ -2571,21 +2622,36 @@ A chart frame, its ChartML part read by [`readXlsxCharts`](#xlcalcxlsxcharts-rea
 interface ChartDrawing extends DrawingFrame {
   kind: 'chart'
   part: string
+  rotation?: number
+  flipX?: boolean
+  flipY?: boolean
 }
+```
+
+### `ChartExFamily`
+
+The series layouts declared by ChartEx, including an open category for extension layouts.
+
+```ts
+type ChartExFamily = 'boxWhisker' | 'clusteredColumn' | 'funnel' | 'paretoLine' |
+  'regionMap' | 'sunburst' | 'treemap' | 'waterfall' | 'extended'
 ```
 
 ### `ChartGroup`
 
-A group of series of one chart type over a pair of axes.
+A group of series of one chart type, with the axes referenced by the file.
 
 ```ts
 interface ChartGroup {
-  type: 'bar' | 'line' | 'area' | 'pie' | 'doughnut' | 'scatter'
+  type: ClassicChartFamily | ChartExFamily
+  layout?: string
   axes: string[]
   series: ChartSeries[]
   direction?: string
   grouping?: string
   scatterStyle?: string
+  radarStyle?: string
+  ofPieType?: string
   gapWidth?: number
   holeSize?: number
 }
@@ -2613,6 +2679,12 @@ interface ChartSeries {
   values?: ChartSource
   x?: ChartSource
   y?: ChartSource
+  size?: ChartSource
+  color?: ChartSource
+  entityId?: ChartSource
+  errorPlus?: ChartSource
+  errorMinus?: ChartSource
+  hidden?: boolean
   style?: ChartStyle
   marker?: { symbol?: string; size?: number }
 }
@@ -2678,6 +2750,28 @@ type CheckCode =
   | 'unknown_sheet'
   | 'unknown_name'
   | 'unsupported'
+```
+
+### `ClassicChartFamily`
+
+The chart families declared by the classic ChartML plot area.
+
+```ts
+type ClassicChartFamily = 'area' | 'area3D' | 'bar' | 'bar3D' | 'bubble' | 'doughnut' |
+  'line' | 'line3D' | 'ofPie' | 'pie' | 'pie3D' | 'radar' | 'scatter' | 'stock' | 'surface' | 'surface3D'
+```
+
+### `ClassicChartPresentation`
+
+Presentation declarations shared by classic Word and Excel charts.
+
+```ts
+interface ClassicChartPresentation {
+    readonly title?: ChartTitlePlacement;
+    readonly legend?: ChartLegendPlacement;
+    readonly view3D?: ChartView3D;
+    readonly plotAreas?: readonly ChartPlotPlacement[];
+}
 ```
 
 ### `ClearKind`
@@ -3258,6 +3352,7 @@ type DrawingAnchor =
   | { kind: 'twoCell'; from: DrawingMarker; to: DrawingMarker; editAs: 'twoCell' | 'oneCell' | 'absolute' }
   | { kind: 'oneCell'; from: DrawingMarker; size: PrintSize }
   | { kind: 'absolute'; bounds: PrintRect }
+  | GroupChildAnchor
 ```
 
 ### `DrawingMarker`
@@ -4120,6 +4215,37 @@ interface GridReference extends ReferenceSpan, CellRect {
 }
 ```
 
+### `GroupChildAnchor`
+
+A member positioned in its parent group's child coordinate space.
+
+```ts
+interface GroupChildAnchor {
+  kind: 'groupChild'
+  parent: DrawingAnchor
+  /** Position and size as fractions of the parent group's child extent. */
+  fractions?: PrintRect
+  /** The ratio of the enclosing group's saved width to height, before ancestor transforms. */
+  parentAspect?: number
+  /** The member's saved aspect ratio before its group scales either axis. */
+  childAspect?: number
+  parentRotation?: number
+  parentFlipX?: boolean
+  parentFlipY?: boolean
+}
+```
+
+### `GroupDrawing`
+
+A drawing group whose members are returned in declaration order.
+
+```ts
+interface GroupDrawing extends DrawingShape {
+  kind: 'group'
+  children: (PictureDrawing | ChartDrawing | ShapeDrawing)[]
+}
+```
+
 ### `Icon`
 
 An icon from a set: the set and the icon's index in it, from 0, in Excel's order (xlsx `iconId`: for `3Arrows`, 0 is the red down arrow and 2 the green up arrow).
@@ -4508,6 +4634,52 @@ interface LookRange {
 }
 ```
 
+### `MarkupAttribute`
+
+A qualified attribute and its decoded value or schema default.
+
+```ts
+interface MarkupAttribute extends XmlName, MarkupScalar {
+    /** False for a default or fixed value supplied by the schema. */
+    readonly specified: boolean;
+}
+```
+
+### `MarkupElement`
+
+An XML declaration with typed lexical values where the vocabulary defines them.
+
+```ts
+interface MarkupElement<Location> extends XmlName {
+    readonly schemaType?: XmlName;
+    readonly source: Location;
+    readonly attributes: readonly MarkupAttribute[];
+    readonly text?: MarkupScalar;
+    /** Character data and child declarations in XML order, including extension markup. */
+    readonly content: readonly (MarkupElement<Location> | string)[];
+}
+```
+
+### `MarkupScalar`
+
+A textual XML value with the decoded value and its schema type, when available.
+
+```ts
+interface MarkupScalar {
+    readonly lexical: string;
+    readonly value: MarkupValue;
+    readonly schemaType?: XmlName;
+}
+```
+
+### `MarkupValue`
+
+A decoded scalar or list. Values outside JavaScript numeric precision retain their lexical spelling.
+
+```ts
+type MarkupValue = string | number | boolean | readonly MarkupValue[];
+```
+
 ### `NameAt`
 
 The name of a function being typed at the caret, in formula text being typed ([`nameAt`](#xlcalc-nameat)), for the Formula AutoComplete
@@ -4817,6 +4989,7 @@ interface PictureDrawing extends DrawingFrame {
   flipY?: boolean
   /** Fractions trimmed from each edge of the original image. */
   crop?: { left: number; top: number; right: number; bottom: number }
+  appearance?: ShapeAppearance<XlsxMarkupSource>
 }
 ```
 
@@ -6776,6 +6949,14 @@ type SessionStructureResult =
   | StructureRefused
 ```
 
+### `ShapeDrawing`
+
+An anchored DrawingML object and its location in the detailed drawing markup.
+
+```ts
+type ShapeDrawing = (DrawingShape & { kind: 'shape' | 'connector' | 'graphicFrame' | 'contentPart' }) | GroupDrawing
+```
+
 ### `Sheet`
 
 A sheet of a [`Book`](#book).
@@ -8417,11 +8598,16 @@ type XlsxCachedCell = Pick<CellResult, 'value' | 'spill' | 'spillOf'>
 
 ### `XlsxChart`
 
-A chart read from ChartML, joined to its frame from [`readXlsxDrawings`](#xlcalcxlsxprint-readxlsxdrawings) by `frame.id`.
+A chart read from ChartML or ChartEx, joined to its frame from [`readXlsxDrawings`](#xlcalcxlsxprint-readxlsxdrawings) by `frame.id`.
 
 ```ts
 interface XlsxChart {
   frame: ChartDrawing
+  format?: 'extended'
+  /** Saved layout, legend and 3-D settings of a classic ChartML chart. */
+  presentation?: ClassicChartPresentation
+  /** ChartEx dashboard declarations with their saved workbook bindings. */
+  dashboards?: readonly ChartDashboard<ChartSource>[]
   title?: ChartSource
   legend?: { position?: string; overlay: boolean }
   groups: ChartGroup[]
@@ -8445,10 +8631,21 @@ interface XlsxCharts {
 
 ### `XlsxDrawing`
 
-A picture, note box or chart frame of a sheet.
+An anchored picture, note, chart, or other DrawingML object on a sheet.
 
 ```ts
-type XlsxDrawing = PictureDrawing | NoteDrawing | ChartDrawing
+type XlsxDrawing = PictureDrawing | NoteDrawing | ChartDrawing | ShapeDrawing
+```
+
+### `XlsxDrawingMarkup`
+
+The workbook’s drawing-related XML parts and issues loading their targets.
+
+```ts
+interface XlsxDrawingMarkup {
+  readonly parts: readonly XlsxMarkupPart[]
+  readonly issues: readonly DrawingReadIssue[]
+}
 ```
 
 ### `XlsxDrawings`
@@ -8597,6 +8794,44 @@ interface XlsxLimits {
    * records 280 times; a zip bomb's parts inflate a thousand times.
    */
   ratio?: number
+}
+```
+
+### `XlsxMarkupPart`
+
+One XML part, its source text, decoded root and package relationships.
+
+```ts
+interface XlsxMarkupPart {
+  readonly name: string
+  readonly text: string
+  readonly root: MarkupElement<XlsxMarkupSource>
+  readonly relationships: readonly XlsxMarkupRelationship[]
+}
+```
+
+### `XlsxMarkupRelationship`
+
+A relationship declared by the source part. Internal targets are package paths.
+
+```ts
+interface XlsxMarkupRelationship {
+  readonly id: string
+  readonly kind: string
+  readonly target: string
+  readonly external: boolean
+}
+```
+
+### `XlsxMarkupSource`
+
+Offsets in the UTF-16 text returned for the containing part by [`readXlsxDrawingMarkup`](#xlcalcxlsxdrawingml-readxlsxdrawingmarkup).
+
+```ts
+interface XlsxMarkupSource {
+  readonly part: string
+  readonly start: number
+  readonly end: number
 }
 ```
 

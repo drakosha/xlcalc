@@ -72,7 +72,7 @@ export async function* drawingParts(pkg: DrawingPackage, issues: DrawingReadIssu
   }
 }
 
-export async function pictureTypes(archive: Archive): Promise<(part: string) => string | undefined> {
+export async function packageContentTypes(archive: Archive): Promise<(part: string) => string | undefined> {
   const xml = await archive.text('[Content_Types].xml') ?? ''
   const types = (tag: string, key: string) => new Map(within(xml, 'Types', tag).map((node) => {
     const attrs = attributes(node.attrs)

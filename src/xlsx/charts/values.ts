@@ -30,11 +30,21 @@ export function resolveChartData(chart: XlsxChart, reader: ChartValueReader): Xl
     const values = reader.resolve?.(data.reference, sheet) ?? directValues(data.reference, sheet, reader)
     return values === undefined ? data : { ...data, count: values.length, points: values.map((value, index) => ({ index, value })) }
   }
-  const series = (item: ChartSeries): ChartSeries => ({
-    ...item, name: source(item.name), categories: source(item.categories), values: source(item.values), x: source(item.x), y: source(item.y),
-  })
+  const series = (item: ChartSeries): ChartSeries => {
+    const result = {
+      ...item, name: source(item.name), categories: source(item.categories), values: source(item.values), x: source(item.x), y: source(item.y),
+    }
+    for (const role of ['size', 'color', 'entityId', 'errorPlus', 'errorMinus'] as const) {
+      if (item[role]) result[role] = source(item[role])
+    }
+    return result
+  }
+  const dashboards = chart.dashboards?.map(dashboard => ({
+    ...dashboard,
+    bindings: dashboard.bindings.map(binding => binding.data ? { ...binding, data: source(binding.data) } : binding),
+  }))
   return {
-    ...chart, title: source(chart.title), groups: chart.groups.map((group) => ({ ...group, series: group.series.map(series) })),
+    ...chart, ...(dashboards && { dashboards }), title: source(chart.title), groups: chart.groups.map((group) => ({ ...group, series: group.series.map(series) })),
     axes: chart.axes.map((axis) => ({ ...axis, title: source(axis.title) })),
   }
 }
