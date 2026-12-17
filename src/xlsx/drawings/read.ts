@@ -1,3 +1,4 @@
+import { choicePrefixes, selectAlternateContent } from '@oxset/ooxml/compatibility'
 import { isChartReference, isDrawingNamespace, readPictureFill, readShapeAppearance, readTransform, relationshipId, type DrawingPercentage, type DrawingTransform } from '@oxset/ooxml/drawingml'
 import { formatAddress, MAX_COLS, MAX_ROWS } from '../../model.js'
 import type { ReadXlsxOptions } from '../types.js'
@@ -27,18 +28,15 @@ function drawingChildren(xml: DrawingXml, node: DrawingXmlNode): readonly Drawin
   return xml.children(node).flatMap(child => {
     if (child.ns !== compatibilityNamespace || child.local !== 'AlternateContent') return [child]
     const branches = xml.children(child).filter(branch => branch.ns === compatibilityNamespace)
-    const branch = branches.find(branch => {
-      if (branch.local !== 'Choice') return false
-      const requires = xml.attribute(branch, '', 'Requires')?.trim()
-      return requires && requires.split(/\s+/).every(prefix => {
-        const ns = branch.namespaces.get(prefix)
-        if (ns === undefined) return false
-        return ns === chartEx2015Namespace || ns === drawing2010Namespace ||
-          ns === drawingNamespace || ns === strictDrawingNamespace ||
-          isChartReference({ ns, local: 'chart' }) || isDrawingNamespace(ns)
-      })
-    }) ?? branches.find(branch => branch.local === 'Fallback')
-    return branch ? drawingChildren(xml, branch) : []
+    const choices = branches.filter(branch => branch.local === 'Choice')
+    const fallback = branches.find(branch => branch.local === 'Fallback')
+    const selected = selectAlternateContent(choices, fallback, branch => {
+      const prefixes = choicePrefixes(xml.attribute(branch, '', 'Requires'))
+      return prefixes.map(prefix => branch.namespaces.get(prefix))
+    }, ns => ns === chartEx2015Namespace || ns === drawing2010Namespace ||
+      ns === drawingNamespace || ns === strictDrawingNamespace ||
+      isChartReference({ ns, local: 'chart' }) || isDrawingNamespace(ns))
+    return selected ? drawingChildren(xml, selected.node) : []
   })
 }
 

@@ -182,6 +182,6 @@
     "fsevents@2.3.3": true
   },
   "dependencies": {
-    "@oxset/ooxml": "0.3.0"
+    "@oxset/ooxml": "0.9.0"
   }
 }

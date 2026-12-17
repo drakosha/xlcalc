@@ -1,3 +1,7 @@
+import {
+  axisAlignedDrawingFrame, childDrawingFrame, drawingFrameAspect, drawingFrameBounds,
+  orientDrawingFrame, type DrawingFrame,
+} from '@oxset/ooxml/drawingml'
 import type { DrawingAnchor, DrawingMarker, XlsxDrawing } from '../drawings/types.js'
 import { parseRange } from '../../structure/area.js'
 import { projectPrintRect, type PrintRectProjection } from './project.js'
@@ -26,7 +30,7 @@ export function printDrawingBounds(anchor: DrawingAnchor, geometry: PrintSheetGe
 function drawingBounds(anchor: DrawingAnchor, geometry: PrintSheetGeometry, scale: number, device?: PrintDeviceGeometry): PrintRect | undefined {
   if (anchor.kind === 'groupChild') {
     const frame = groupMemberFrame(anchor, geometry, scale, device)
-    if (frame) return frameBounds(frame)
+    if (frame) return drawingFrameBounds(frame)
     return
   }
   if (anchor.kind === 'absolute') {
@@ -52,80 +56,24 @@ function drawingBounds(anchor: DrawingAnchor, geometry: PrintSheetGeometry, scal
   if (to && to.x > from.x && to.y > from.y) return { ...from, width: to.x - from.x, height: to.y - from.y }
 }
 
-interface Point {
-  x: number
-  y: number
-}
-
-interface FrameAxes {
-  origin: Point
-  horizontal: Point
-  vertical: Point
-}
-
-function pointAt(frame: FrameAxes, x: number, y: number): Point {
-  return {
-    x: frame.origin.x + frame.horizontal.x * x + frame.vertical.x * y,
-    y: frame.origin.y + frame.horizontal.y * x + frame.vertical.y * y,
-  }
-}
-
-function transformAxes(
-  frame: FrameAxes, aspect: number, degrees: number, flipX: boolean, flipY: boolean,
-): FrameAxes {
-  const angle = degrees * Math.PI / 180
-  const cos = Math.cos(angle)
-  const sin = Math.sin(angle)
-  const horizontalSign = flipX ? -1 : 1
-  const verticalSign = flipY ? -1 : 1
-  // Convert the local rotation to normalized coordinates before applying ancestor scales.
-  const center = pointAt(frame, 0.5, 0.5)
-  const basis = { ...frame, origin: { x: 0, y: 0 } }
-  const horizontal = pointAt(basis, horizontalSign * cos, horizontalSign * sin * aspect)
-  const vertical = pointAt(basis, -verticalSign * sin / aspect, verticalSign * cos)
-  return {
-    origin: { x: center.x - (horizontal.x + vertical.x) / 2, y: center.y - (horizontal.y + vertical.y) / 2 },
-    horizontal, vertical,
-  }
-}
-
-function frameAspect(frame: FrameAxes): number {
-  return Math.hypot(frame.horizontal.x, frame.horizontal.y) / Math.hypot(frame.vertical.x, frame.vertical.y)
-}
-
 function groupMemberFrame(
   anchor: Extract<DrawingAnchor, { kind: 'groupChild' }>, geometry: PrintSheetGeometry, scale: number, device?: PrintDeviceGeometry,
-): FrameAxes | undefined {
+): DrawingFrame | undefined {
   const { fractions, parent } = anchor
   if (!fractions || fractions.width <= 0 || fractions.height <= 0) return
-  let frame: FrameAxes | undefined
+  let frame: DrawingFrame | undefined
   if (parent.kind === 'groupChild') {
     frame = groupMemberFrame(parent, geometry, scale, device)
   } else {
     const rect = drawingBounds(parent, geometry, scale, device)
-    if (rect) frame = {
-      origin: { x: rect.x, y: rect.y }, horizontal: { x: rect.width, y: 0 }, vertical: { x: 0, y: rect.height },
-    }
+    if (rect) frame = axisAlignedDrawingFrame(rect)
   }
   if (!frame) return
   if (anchor.parentRotation || anchor.parentFlipX || anchor.parentFlipY) {
-    const aspect = (parent.kind === 'groupChild' ? anchor.parentAspect : undefined) ?? frameAspect(frame)
-    frame = transformAxes(frame, aspect, anchor.parentRotation ?? 0, anchor.parentFlipX ?? false, anchor.parentFlipY ?? false)
+    const aspect = (parent.kind === 'groupChild' ? anchor.parentAspect : undefined) ?? drawingFrameAspect(frame)
+    frame = orientDrawingFrame(frame, aspect, anchor.parentRotation ?? 0, anchor.parentFlipX ?? false, anchor.parentFlipY ?? false)
   }
-  return {
-    origin: pointAt(frame, fractions.x, fractions.y),
-    horizontal: { x: frame.horizontal.x * fractions.width, y: frame.horizontal.y * fractions.width },
-    vertical: { x: frame.vertical.x * fractions.height, y: frame.vertical.y * fractions.height },
-  }
-}
-
-function frameBounds({ origin, horizontal, vertical }: FrameAxes): PrintRect {
-  return {
-    x: origin.x + Math.min(0, horizontal.x) + Math.min(0, vertical.x),
-    y: origin.y + Math.min(0, horizontal.y) + Math.min(0, vertical.y),
-    width: Math.abs(horizontal.x) + Math.abs(vertical.x),
-    height: Math.abs(horizontal.y) + Math.abs(vertical.y),
-  }
+  return childDrawingFrame(frame, fractions)
 }
 
 function rotatedBounds(bounds: PrintRect, rotation: number): PrintRect {
@@ -143,7 +91,7 @@ function printObjectBounds(drawing: XlsxDrawing, bounds: PrintRect, geometry: Pr
   if (anchor.kind !== 'groupChild') return rotatedBounds(bounds, drawing.rotation)
   const frame = groupMemberFrame(anchor, geometry, 1)
   if (!frame) return bounds
-  return frameBounds(transformAxes(frame, anchor.childAspect ?? frameAspect(frame), drawing.rotation, false, false))
+  return drawingFrameBounds(orientDrawingFrame(frame, anchor.childAspect ?? drawingFrameAspect(frame), drawing.rotation, false, false))
 }
 
 function noteRegions(
