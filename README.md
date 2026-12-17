@@ -68,7 +68,7 @@ A bundle includes only the entry points it imports. Sizes are for the browser, b
 | `xlcalc/core` | the same API without five groups of rarely used functions, which `registerFunctions` loads from `xlcalc/functions` ([Groups of functions](docs/function-groups.md)) | `compute` 344 KB (130), all 741 KB (274) |
 | `xlcalc/functions` | the groups: `engineering`, `finance`, `lambda`, `statistics`, `xml`, `allFunctions` | 102 KB (41) |
 | `xlcalc/xlsx` | `readXlsx`, `writeXlsx`, `fromLegacy` | 362 KB (135) |
-| `xlcalc/xlsx/print` | lay out worksheet pages and drawings ([Worksheet printing](docs/xlsx-print.md)) | 67 KB (26) |
+| `xlcalc/xlsx/print` | lay out worksheet pages and drawings ([Worksheet printing](docs/xlsx-print.md)) | 67 KB (27) |
 | `xlcalc/xlsx/charts` | read chart data and resolve series against a session ([Chart data](docs/xlsx-print.md#chart-data)) | 68 KB (26) |
 | `xlcalc/xlsx/drawingml` | read typed drawing and chart declarations with source offsets ([Drawing and chart XML](docs/xlsx-print.md#drawing-and-chart-xml)) | 441 KB (68) |
 | `xlcalc/xlsx/keep` | `openKept`, `writeKept`, `inspectKept`: a workbook written over the file it was read from, keeping its charts, pictures and everything else the workbook does not hold ([Writing over the original file](docs/xlsx-keep.md)) | 458 KB (171) |

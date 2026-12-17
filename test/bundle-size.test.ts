@@ -42,7 +42,8 @@ describe('bundle size', () => {
     const read = /\/xlsx\/print\/read\./
     const layout = /\/xlsx\/print\/layout\./
     const printing = await minified('export * from ' + lib('xlsx-print.js'))
-    expect(printing.bytes).toBeLessThan(60 * 1024)
+    // 69,454 bytes of dist with DrawingML group geometry and shape appearance.
+    expect(printing.bytes).toBeLessThan(70 * 1024)
     expect(printing.used).toEqual(expect.arrayContaining([expect.stringMatching(layout)]))
     expect(printing.used.filter((file) => read.test(file))).toEqual([])
     expect(printing.used.some(file => file.includes('node_modules/@oxset/ooxml/dist/drawingml/'))).toBe(true)
@@ -53,11 +54,11 @@ describe('bundle size', () => {
     }
   }, 60_000)
 
-  it('ChartML and chart source resolution are opt-in, including when using XLSX print, and under 52 KB', async () => {
+  it('ChartML and chart source resolution are opt-in, including when using XLSX print, and under 72 KB', async () => {
     const isChart = (file: string) => /\/xlsx(?:\/charts\/|-charts\.(?:ts|js)$)/.test(file)
     const charts = await minified('export * from ' + lib('xlsx-charts.js'))
-    // 48,831 bytes of dist at 0.90.0: the ChartML reader with the archive and drawing anchors it reads through
-    expect(charts.bytes).toBeLessThan(52 * 1024)
+    // 70,492 bytes of dist with classic chart presentation, ChartEx and DrawingML group geometry.
+    expect(charts.bytes).toBeLessThan(72 * 1024)
     expect(charts.used.filter(isChart)).toEqual(expect.arrayContaining([
       expect.stringMatching(/\/charts\/read\./), expect.stringMatching(/\/charts\/values\./),
     ]))
