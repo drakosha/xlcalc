@@ -70,14 +70,20 @@ describe('bundle size', () => {
     expect(printing.used.some(sharedChart)).toBe(false)
     const isSharedOoxml = (file: string) => file.includes('node_modules/@oxset/ooxml/')
     const isSharedZip = (file: string) => file.includes('node_modules/@oxset/ooxml/dist/zip/')
+    const isSharedCfb = (file: string) => file.includes('node_modules/@oxset/ooxml/dist/cfb/')
     for (const entry of ['index.js', 'core.js', 'xlsx.js', 'xlsx-keep.js', 'xls.js', 'xlsb.js']) {
       const { used } = await minified('export * from ' + lib(entry))
       expect(used.filter(isChart), entry).toEqual([])
       const shared = used.filter(isSharedOoxml)
       if (entry === 'index.js' || entry === 'core.js') {
         expect(shared, entry).toEqual([])
+      } else if (entry === 'xls.js') {
+        // The XLS entry shares the OPC ZIP (`@oxset/ooxml/zip`) and MS-CFB (`@oxset/ooxml/cfb`) layers without pulling ChartML, DrawingML, compatibility or markup.
+        expect(shared.filter(file => !isSharedZip(file) && !isSharedCfb(file)), entry).toEqual([])
+        expect(shared.some(isSharedZip), entry).toBe(true)
+        expect(shared.some(isSharedCfb), entry).toBe(true)
       } else {
-        // File entries share the OPC ZIP layer (`@oxset/ooxml/zip`) without pulling ChartML, DrawingML, compatibility or markup.
+        // File entries share the OPC ZIP layer (`@oxset/ooxml/zip`) without pulling CFB, ChartML, DrawingML, compatibility or markup.
         expect(shared.filter(file => !isSharedZip(file)), entry).toEqual([])
         expect(shared.some(isSharedZip), entry).toBe(true)
       }
