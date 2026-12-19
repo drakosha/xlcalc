@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.93.0 (2026-12-19)
+
+Added:
+
+- `xlcalc/xlsx/drawingml` exposes `readXlsxDrawingMarkup` and the shared schema-backed DrawingML/ChartML markup types (`MarkupAttribute`, `MarkupElement`, `MarkupScalar`, `MarkupValue`) for inspecting full drawing, chart, style and theme XML parts without pulling schema tables into the other entry points.
+- `xlcalc/xlsx/charts` reads classic chart presentation overrides (`ClassicChartPresentation`), ChartEx plots and dashboard bindings (`ChartDashboard`, `ChartDashboardArtifact`, `ChartDashboardBinding`), and resolves live workbook values across both classic and extended charts.
+- `xlcalc/xlsx/print` reads nested drawing groups in child coordinate spaces, anchored shapes, zero-extent fallback transforms, VML note geometry, ChartEx compatibility branches, and shape appearance (`ShapeAppearance`, `ShapeFill`, `ShapeLine`, `ShapeColor`).
+
+Changed:
+
+- Shared ChartML, DrawingML, Markup Compatibility and ZIP codecs are now provided by `@oxset/ooxml` (`^0.10.0`, MIT, zero runtime dependencies). The calculation entry points (`xlcalc`, `xlcalc/core`) stay independent and include zero bytes from `@oxset/ooxml`.
+
 ## 0.92.0 (2026-11-28)
 
 - Breaking file API change. The normal Excel readers and writers now carry saved worksheet settings in `sheet.print` and row geometry in `sheet.rowDefaults`. The separate `WithPrint` functions and binary print subpaths are gone. The layout and drawing functions stay in `xlcalc/xlsx/print`.
