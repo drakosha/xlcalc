@@ -4,7 +4,7 @@ import type { ChartAxis as ParsedAxis, ChartGroupKind, ChartGroup as ParsedGroup
 import { isDrawingNamespace, readSolidFill, rgbHex } from '@oxset/ooxml/drawingml'
 import { xmlNumber } from '../drawings/anchors.js'
 import { drawingParts, drawingTheme, openDrawingPackage } from '../drawings/package.js'
-import { frames } from '../drawings/read.js'
+import { chartFrames } from '../drawings/read.js'
 import type { ChartDrawing, DrawingReadIssue } from '../drawings/types.js'
 import { drawingXml, type DrawingXml, type DrawingXmlNode } from '../drawings/xml.js'
 import { palette } from '../styles/color.js'
@@ -162,7 +162,7 @@ export async function readXlsxCharts(data: Uint8Array | ArrayBuffer, opts?: Read
   const charts: XlsxChart[] = []
   let theme: string[] | undefined
   for await (const part of drawingParts(pkg, issues, false)) {
-    for (const frame of frames(part, issues, true)) {
+    for (const frame of chartFrames(part, issues)) {
       if (frame.kind !== 'chart') continue
       const xml = await pkg.archive.text(frame.part)
       if (xml === undefined) {

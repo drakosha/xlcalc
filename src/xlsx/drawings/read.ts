@@ -1,12 +1,12 @@
 import { choicePrefixes, selectAlternateContent } from '@oxset/ooxml/compatibility'
-import { isChartReference, isDrawingNamespace, readPictureFill, readShapeAppearance, readTransform, relationshipId, type DrawingPercentage, type DrawingTransform } from '@oxset/ooxml/drawingml'
+import { isChartReference, isDrawingNamespace, readPictureFill, readShapeAppearance, readTransform, relationshipId, type DrawingPercentage, type DrawingTransform, type ShapeAppearance } from '@oxset/ooxml/drawingml'
 import { formatAddress, MAX_COLS, MAX_ROWS } from '../../model.js'
 import type { ReadXlsxOptions } from '../types.js'
 import { attributes, element, elements, flag, ownEntry } from '../xml/scan.js'
 import { decodeXml } from '../xml/text.js'
 import { anchorOf, groupChildAnchor, vmlAnchor, vmlStyleAnchor, xmlNumber } from './anchors.js'
 import { drawingParts, openDrawingPackage, packageContentTypes, type DrawingPart } from './package.js'
-import type { ChartDrawing, DrawingAnchor, DrawingReadIssue, NoteDrawing, ShapeDrawing, XlsxDrawing, XlsxDrawings } from './types.js'
+import type { ChartDrawing, DrawingAnchor, DrawingReadIssue, NoteDrawing, PictureDrawing, ShapeDrawing, XlsxDrawing, XlsxDrawings, XlsxMarkupSource } from './types.js'
 import { drawingXml, type DrawingXml, type DrawingXmlNode } from './xml.js'
 
 const drawingNamespace = 'http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing'
@@ -56,13 +56,24 @@ function cropFraction(side: DrawingPercentage | undefined): number {
   return (xmlNumber(side.raw) ?? 0) / 100000
 }
 
-export function frames(part: DrawingPart, issues: DrawingReadIssue[], onlyCharts: boolean): Exclude<XlsxDrawing, NoteDrawing>[] {
+interface DrawingReadAdapter {
+  appearance(
+    access: DrawingXml, shape: DrawingXmlNode | undefined, properties: DrawingXmlNode[],
+    sourceOf: (node: DrawingXmlNode) => XlsxMarkupSource,
+  ): ShapeAppearance<XlsxMarkupSource> | undefined
+  picture(
+    access: DrawingXml, part: DrawingPart, properties: DrawingXmlNode[],
+    report: (reason: DrawingReadIssue['reason']) => void,
+  ): { part: string; crop?: PictureDrawing['crop'] } | undefined
+}
+
+function scanFrames(part: DrawingPart, issues: DrawingReadIssue[], adapter?: DrawingReadAdapter): Exclude<XlsxDrawing, NoteDrawing>[] {
+  const onlyCharts = adapter === undefined
   const { xml, sheet } = part
   const access = drawingXml(xml)
   if (!access) return []
   const root = access.root
   if (root.ns !== drawingNamespace && root.ns !== strictDrawingNamespace) return []
-  const appearanceXml = { ...access, children: (node: DrawingXmlNode) => drawingChildren(access, node) }
   const sourceOf = (node: DrawingXmlNode) => ({ part: part.part, start: node.start, end: node.end })
   const hostNode = (node: DrawingXmlNode) => node.ns === root.ns
   const drawings: Exclude<XlsxDrawing, NoteDrawing>[] = []
@@ -108,9 +119,7 @@ export function frames(part: DrawingPart, issues: DrawingReadIssue[], onlyCharts
     }
     const alternativeText = descr === undefined ? {} : { alt: decodeXml(descr) }
     const source = sourceOf(object)
-    const appearance = onlyCharts || kind === 'chart' ? undefined : readShapeAppearance(
-      appearanceXml, shape ? appearanceXml.children(shape) : [], properties.filter(node => node.local === 'style'), sourceOf,
-    )
+    const appearance = !adapter || kind === 'chart' ? undefined : adapter.appearance(access, shape, properties, sourceOf)
     const appearanceFields = appearance ? { appearance } : {}
     if (kind === 'group') {
       const members = drawingChildren(access, object).filter(isObject)
@@ -120,42 +129,36 @@ export function frames(part: DrawingPart, issues: DrawingReadIssue[], onlyCharts
       })
       return { ...frame, kind, source, children, ...orientation, ...alternativeText, ...appearanceFields }
     }
-    if (kind !== 'picture' && kind !== 'chart') {
+    if (kind === 'chart') {
+      const relationship = reference ? relationshipId(access, reference, 'id') : undefined
+      const relationshipKind = reference?.ns === chartExNamespace ? 'chartEx' : 'chart'
+      const rel = part.rels.find((link) => link.id === relationship && link.kind === relationshipKind)
+      if (!rel || rel.external) {
+        report('missingPart')
+        return
+      }
+      const drawing: ChartDrawing = { ...frame, kind, part: rel.target, ...orientation }
+      if (onlyCharts) charts.push(drawing)
+      return drawing
+    }
+    if (kind !== 'picture') {
       const graphic = kind === 'graphicFrame' ? access.children(object)
         .find(node => node.local === 'graphic' && isDrawingNamespace(node.ns)) : undefined
       const graphicData = graphic && access.children(graphic)
         .find(node => node.local === 'graphicData' && isDrawingNamespace(node.ns))
       const graphicDataUri = graphicData && access.attribute(graphicData, '', 'uri')
-      const id = kind === 'contentPart' ? relationshipId(access, object, 'id') : undefined
+      const relId = kind === 'contentPart' ? relationshipId(access, object, 'id') : undefined
       return {
         ...frame, kind, source, ...orientation, ...alternativeText, ...appearanceFields,
         ...(graphicDataUri !== undefined && { graphicDataUri }),
-        ...(id !== undefined && { relationshipId: id }),
+        ...(relId !== undefined && { relationshipId: relId }),
       }
     }
-    const fill = kind === 'picture' ? properties.find(node => node.local === 'blipFill') : undefined
-    const picture = fill && readPictureFill(access, fill)
-    const blip = picture && picture.blips[0]
-    const relationship = reference ? relationshipId(access, reference, 'id') : blip ? blip.embed ?? blip.link : undefined
-    const relationshipKind = kind === 'picture' ? 'image' : reference?.ns === chartExNamespace ? 'chartEx' : 'chart'
-    const rel = part.rels.find((link) => link.id === relationship && link.kind === relationshipKind)
-    if (!rel || rel.external) {
-      report(rel?.external && kind === 'picture' ? 'externalImage' : 'missingPart')
-      return
-    }
-    if (kind === 'chart') {
-      const drawing: ChartDrawing = { ...frame, kind, part: rel.target, ...orientation }
-      if (onlyCharts) charts.push(drawing)
-      return drawing
-    }
-    const crop = picture?.rectangles[0]
-    const hasCrop = crop && (crop.left || crop.top || crop.right || crop.bottom)
+    const picture = adapter?.picture(access, part, properties, report)
+    if (!picture) return
     return {
-      ...frame, kind: 'picture', part: rel.target, ...orientation, ...alternativeText, ...appearanceFields,
-      ...(hasCrop ? { crop: {
-        left: cropFraction(crop.left), top: cropFraction(crop.top),
-        right: cropFraction(crop.right), bottom: cropFraction(crop.bottom),
-      } } : {}),
+      ...frame, kind: 'picture', part: picture.part, ...orientation, ...alternativeText, ...appearanceFields,
+      ...(picture.crop ? { crop: picture.crop } : {}),
     }
   }
   for (const [index, item] of access.children(root).entries()) {
@@ -177,6 +180,46 @@ export function frames(part: DrawingPart, issues: DrawingReadIssue[], onlyCharts
     if (drawing && !onlyCharts) drawings.push(drawing)
   }
   return onlyCharts ? charts : drawings
+}
+
+/** Reads chart frames only, keeping DrawingML shape appearance and picture-fill readers out of `xlcalc/xlsx/charts`. */
+export function chartFrames(part: DrawingPart, issues: DrawingReadIssue[]): ChartDrawing[] {
+  return scanFrames(part, issues) as ChartDrawing[]
+}
+
+function fullDrawingAdapter(): DrawingReadAdapter {
+  return {
+    appearance(access, shape, properties, sourceOf) {
+      const appearanceXml = { ...access, children: (node: DrawingXmlNode) => drawingChildren(access, node) }
+      return readShapeAppearance(
+        appearanceXml, shape ? appearanceXml.children(shape) : [], properties.filter(node => node.local === 'style'), sourceOf,
+      )
+    },
+    picture(access, part, properties, report) {
+      const fill = properties.find(node => node.local === 'blipFill')
+      const picture = fill && readPictureFill(access, fill)
+      const blip = picture && picture.blips[0]
+      const relationship = blip ? blip.embed ?? blip.link : undefined
+      const rel = part.rels.find((link) => link.id === relationship && link.kind === 'image')
+      if (!rel || rel.external) {
+        report(rel?.external ? 'externalImage' : 'missingPart')
+        return
+      }
+      const crop = picture?.rectangles[0]
+      const hasCrop = crop && (crop.left || crop.top || crop.right || crop.bottom)
+      return {
+        part: rel.target,
+        ...(hasCrop ? { crop: {
+          left: cropFraction(crop.left), top: cropFraction(crop.top),
+          right: cropFraction(crop.right), bottom: cropFraction(crop.bottom),
+        } } : {}),
+      }
+    },
+  }
+}
+
+export function frames(part: DrawingPart, issues: DrawingReadIssue[], onlyCharts = false): Exclude<XlsxDrawing, NoteDrawing>[] {
+  return onlyCharts ? chartFrames(part, issues) : scanFrames(part, issues, fullDrawingAdapter())
 }
 
 function noteDrawings(part: DrawingPart, issues: DrawingReadIssue[]): NoteDrawing[] {

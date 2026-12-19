@@ -7,6 +7,7 @@
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import ts from 'typescript'
 import { describe, expect, it } from 'vitest'
 import { CONFIG_VERSION, FUNCTION_NAMES } from '../src/index.js'
 import { PACKAGE_NAME } from '../src/config.js'
@@ -32,22 +33,21 @@ describe('package', () => {
     expect(CONFIG_VERSION).not.toMatch(/formulajs/)
   })
 
-  it('dependencies: none, HyperFormula nowhere', () => {
-    expect(pkg.dependencies ?? {}).toEqual({})
+  it('dependencies: only shared @oxset/ooxml, HyperFormula nowhere', () => {
+    expect(Object.keys(pkg.dependencies ?? {})).toEqual(['@oxset/ooxml'])
     expect(pkg.peerDependencies ?? {}).toEqual({})
     expect(pkg.optionalDependencies ?? {}).toEqual({})
     expect(Object.keys(pkg.devDependencies ?? {})).not.toContain('hyperformula')
     expect(readFileSync(join(root, 'package-lock.json'), 'utf8')).not.toMatch(/hyperformula/i)
   })
 
-  it('sources import only their own files', () => {
+  it('sources import only their own files and @oxset/ooxml', () => {
     const src = join(root, 'src')
     const bad: string[] = []
     for (const file of readdirSync(src, { recursive: true, encoding: 'utf8' }).filter((f) => f.endsWith('.ts'))) {
       const text = readFileSync(join(src, file), 'utf8')
-      for (const m of text.matchAll(/(?:^|\n)\s*(?:import|export)[^'"\n]*?from\s+'([^']+)'|import\(\s*'([^']+)'\s*\)/g)) {
-        const spec = m[1] ?? m[2]
-        if (!/^\.\.?\//.test(spec)) bad.push(`${file}: ${spec}`)
+      for (const { fileName: spec } of ts.preProcessFile(text, true, true).importedFiles) {
+        if (!/^\.\.?\//.test(spec) && !spec.startsWith('@oxset/ooxml/')) bad.push(`${file}: ${spec}`)
       }
     }
     expect(bad).toEqual([])

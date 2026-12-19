@@ -7,6 +7,7 @@ import { layoutPrintPages as layout, layoutPrintWorkbook as workbookLayout } fro
 import { printPaperSize as paperSize } from './xlsx/print/paper.js'
 import { projectPrintRect as project } from './xlsx/print/project.js'
 
+export type { ShapeAppearance, ShapeColor, ShapeFill, ShapeLine } from '@oxset/ooxml/drawingml'
 export type {
   PrintHeaderFooterContext, PrintHeaderFooterRun, PrintHeaderFooterSections, PrintHeaderFooterStyle,
 } from './xlsx/print/header-footer.js'

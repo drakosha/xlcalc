@@ -12,7 +12,7 @@ import { libUrl } from './fixtures/target.js'
 
 /** The minified bundle of `contents` (imports of the build under test) and the files it took code from. */
 async function minified(contents: string): Promise<{ bytes: number; used: string[] }> {
-  const r = await build({ stdin: { contents, loader: 'ts', resolveDir: fileURLToPath(new URL('..', import.meta.url)) }, bundle: true, minify: true, format: 'esm', platform: 'browser', target: 'es2020', write: false, metafile: true, logLevel: 'silent' })
+  const r = await build({ stdin: { contents, loader: 'ts', resolveDir: fileURLToPath(new URL('..', import.meta.url)) }, bundle: true, minify: true, format: 'esm', platform: 'browser', target: 'es2020', preserveSymlinks: true, write: false, metafile: true, logLevel: 'silent' })
   const used = Object.entries(Object.values(r.metafile.outputs)[0].inputs).flatMap(([f, v]) => (v.bytesInOutput > 0 ? [f] : []))
   return { bytes: r.outputFiles[0].contents.length, used }
 }
@@ -23,13 +23,13 @@ const locales = (used: string[]) => used.filter((f) => /\/locales\//.test(f)).ma
 describe('bundle size', () => {
   it('keeps the XLS converter in its own entry point', async () => {
     const xls = await minified(`export * from ${lib('xls.js')}`)
-    expect(xls.bytes).toBeLessThan(390 * 1024)
+    expect(xls.bytes).toBeLessThan(398 * 1024)
     expect(xls.used).toEqual(expect.arrayContaining([
       expect.stringMatching(/\/xls\/print-markup\./), expect.stringMatching(/\/xlsx\/print\/read\./),
     ]))
     const connections = await minified(`export * from ${lib('xls-connections.js')}`)
     const isConnectionDetails = (file: string) => /\/xls\/connection-details\./.test(file)
-    expect(connections.bytes).toBeLessThan(394 * 1024)
+    expect(connections.bytes).toBeLessThan(402 * 1024)
     expect(connections.used.some(isConnectionDetails)).toBe(true)
     expect(xls.used.some(isConnectionDetails)).toBe(false)
     for (const entry of ['index.js', 'xlsx.js', 'xlsx-keep.js', 'xlsx-print.js', 'xlsb.js']) {
@@ -42,8 +42,8 @@ describe('bundle size', () => {
     const read = /\/xlsx\/print\/read\./
     const layout = /\/xlsx\/print\/layout\./
     const printing = await minified('export * from ' + lib('xlsx-print.js'))
-    // 69,454 bytes of dist with DrawingML group geometry and shape appearance.
-    expect(printing.bytes).toBeLessThan(70 * 1024)
+    // 69,454 bytes of dist with DrawingML group geometry and shape appearance; headroom covers shared @oxset/ooxml/zip.
+    expect(printing.bytes).toBeLessThan(76 * 1024)
     expect(printing.used).toEqual(expect.arrayContaining([expect.stringMatching(layout)]))
     expect(printing.used.filter((file) => read.test(file))).toEqual([])
     expect(printing.used.some(file => file.includes('node_modules/@oxset/ooxml/dist/drawingml/'))).toBe(true)
@@ -54,11 +54,11 @@ describe('bundle size', () => {
     }
   }, 60_000)
 
-  it('ChartML and chart source resolution are opt-in, including when using XLSX print, and under 72 KB', async () => {
+  it('ChartML and chart source resolution are opt-in, including when using XLSX print, and under 76 KB', async () => {
     const isChart = (file: string) => /\/xlsx(?:\/charts\/|-charts\.(?:ts|js)$)/.test(file)
     const charts = await minified('export * from ' + lib('xlsx-charts.js'))
-    // 70,492 bytes of dist with classic chart presentation, ChartEx and DrawingML group geometry.
-    expect(charts.bytes).toBeLessThan(72 * 1024)
+    // 70,492 bytes of dist with classic chart presentation, ChartEx and DrawingML group geometry; headroom covers shared @oxset/ooxml/zip.
+    expect(charts.bytes).toBeLessThan(76 * 1024)
     expect(charts.used.filter(isChart)).toEqual(expect.arrayContaining([
       expect.stringMatching(/\/charts\/read\./), expect.stringMatching(/\/charts\/values\./),
     ]))
@@ -68,10 +68,19 @@ describe('bundle size', () => {
     const printing = await minified('export * from ' + lib('xlsx-print.js'))
     expect(printing.used.filter(isChart)).toEqual([])
     expect(printing.used.some(sharedChart)).toBe(false)
+    const isSharedOoxml = (file: string) => file.includes('node_modules/@oxset/ooxml/')
+    const isSharedZip = (file: string) => file.includes('node_modules/@oxset/ooxml/dist/zip/')
     for (const entry of ['index.js', 'core.js', 'xlsx.js', 'xlsx-keep.js', 'xls.js', 'xlsb.js']) {
       const { used } = await minified('export * from ' + lib(entry))
       expect(used.filter(isChart), entry).toEqual([])
-      expect(used.filter(file => file.includes('node_modules/@oxset/ooxml/')), entry).toEqual([])
+      const shared = used.filter(isSharedOoxml)
+      if (entry === 'index.js' || entry === 'core.js') {
+        expect(shared, entry).toEqual([])
+      } else {
+        // File entries share the OPC ZIP layer (`@oxset/ooxml/zip`) without pulling ChartML, DrawingML, compatibility or markup.
+        expect(shared.filter(file => !isSharedZip(file)), entry).toEqual([])
+        expect(shared.some(isSharedZip), entry).toBe(true)
+      }
     }
   }, 60_000)
 
@@ -86,9 +95,8 @@ describe('bundle size', () => {
 
   it('XLSB has its own budget and its converters stay outside the other entry points', async () => {
     const xlsb = await minified(`export * from ${lib('xlsb.js')}`)
-    // 331,153 bytes of dist with sheet default widths in the shared reader; the room over it lets the xlsx reader grow by
-    // a release or two before the converter is made smaller.
-    expect(xlsb.bytes).toBeLessThan(336 * 1024)
+    // 343,604 bytes of dist; headroom covers shared @oxset/ooxml/zip (including ZIP64) and incremental reader growth.
+    expect(xlsb.bytes).toBeLessThan(344 * 1024)
     expect(xlsb.used).toEqual(expect.arrayContaining([expect.stringMatching(/\/xlsb\/print-markup\./)]))
     for (const entry of ['index.js', 'xlsx.js', 'xlsx-keep.js']) {
       const { used } = await minified(`export * from ${lib(entry)}`)

@@ -1,6 +1,6 @@
 # Third-party code in xlcalc
 
-xlcalc has no runtime dependencies. Part of its code is ported (copied, typed and modified) from two MIT-licensed projects and one under the Apache License 2.0; each file that holds ported code names its source, version and copyright in its header.
+xlcalc depends only on the shared zero-dependency MIT package `@oxset/ooxml` for OOXML chart and drawing readers. Part of xlcalc's code is ported (copied, typed and modified) from two MIT-licensed projects and one under the Apache License 2.0; each file that holds ported code names its source, version and copyright in its header.
 
 | project | version | license | ported into |
 |---|---|---|---|

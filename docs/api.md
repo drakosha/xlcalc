@@ -6949,12 +6949,111 @@ type SessionStructureResult =
   | StructureRefused
 ```
 
+### `ShapeAppearance`
+
+Direct fills, outlines, and style-matrix references declared on a DrawingML shape.
+
+```ts
+interface ShapeAppearance<Location> {
+    readonly fills: readonly ShapeFill<Location>[];
+    readonly lines: readonly ShapeLine<Location>[];
+    readonly references: readonly {
+        readonly source: Location;
+        readonly kind: 'fill' | 'line';
+        readonly index?: string;
+        readonly color?: ShapeColor<Location>;
+    }[];
+}
+```
+
+### `ShapeColor`
+
+A DrawingML color declaration paired with its source location and ordered transforms.
+
+```ts
+interface ShapeColor<Location> extends Omit<DrawingColor<Location>, 'xml' | 'transforms'> {
+    readonly source: Location;
+    readonly transforms: readonly {
+        readonly source: Location;
+        readonly name: string;
+        readonly value?: string;
+    }[];
+}
+```
+
 ### `ShapeDrawing`
 
 An anchored DrawingML object and its location in the detailed drawing markup.
 
 ```ts
 type ShapeDrawing = (DrawingShape & { kind: 'shape' | 'connector' | 'graphicFrame' | 'contentPart' }) | GroupDrawing
+```
+
+### `ShapeFill`
+
+A DrawingML shape fill declaration (`noFill`, `grpFill`, `solidFill`, `gradFill`, `pattFill`, or `blipFill`).
+
+```ts
+type ShapeFill<Location> = {
+    readonly source: Location;
+} & ({
+    readonly kind: 'none' | 'group';
+} | {
+    readonly kind: 'solid';
+    readonly color?: ShapeColor<Location>;
+} | {
+    readonly kind: 'gradient';
+    readonly flip?: string;
+    readonly rotateWithShape?: string;
+    readonly stops: readonly {
+        readonly source: Location;
+        readonly position?: DrawingPercentage;
+        readonly color?: ShapeColor<Location>;
+    }[];
+    readonly shades: readonly GradientShade<Location>[];
+    readonly tileRectangles: readonly Rectangle<Location>[];
+} | {
+    readonly kind: 'pattern';
+    readonly preset?: string;
+    readonly foreground?: ShapeColor<Location>;
+    readonly background?: ShapeColor<Location>;
+} | {
+    readonly kind: 'picture';
+    readonly dpi?: string;
+    readonly rotateWithShape?: string;
+    readonly blips: readonly Sourced<Location, Blip<Location>>[];
+    readonly rectangles: readonly Rectangle<Location>[];
+    readonly modes: readonly PictureMode<Location>[];
+});
+```
+
+### `ShapeLine`
+
+A DrawingML outline (`a:ln`) declaration with width in EMUs, fills, dashes, joins, and line ends.
+
+```ts
+interface ShapeLine<Location> {
+    readonly source: Location;
+    /** EMU, as stored in the XML. */
+    readonly width?: string;
+    readonly cap?: string;
+    readonly compound?: string;
+    readonly alignment?: string;
+    readonly fills: readonly ShapeFill<Location>[];
+    readonly dashes: readonly LineDash<Location>[];
+    readonly joins: readonly {
+        readonly source: Location;
+        readonly kind: 'round' | 'bevel' | 'miter';
+        readonly limit?: DrawingPercentage;
+    }[];
+    readonly ends: readonly {
+        readonly source: Location;
+        readonly end: 'head' | 'tail';
+        readonly kind?: string;
+        readonly width?: string;
+        readonly length?: string;
+    }[];
+}
 ```
 
 ### `Sheet`
