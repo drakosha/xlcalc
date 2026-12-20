@@ -20,6 +20,7 @@ export const ENTRIES: readonly [string, string][] = [
   ['xlcalc/entry', 'src/typed-entry.ts'],
   ['xlcalc/xlsx', 'src/xlsx.ts'],
   ['xlcalc/xlsx/keep', 'src/xlsx-keep.ts'],
+  ['xlcalc/agent', 'src/agent.ts'],
   ['xlcalc/xlsx/print', 'src/xlsx-print.ts'],
   ['xlcalc/xlsx/charts', 'src/xlsx-charts.ts'],
   ['xlcalc/xlsx/drawingml', 'src/xlsx-drawingml.ts'],
@@ -36,7 +37,6 @@ export const ENTRIES: readonly [string, string][] = [
   ['xlcalc/regex', 'src/regex/index.ts'],
   ['xlcalc/pivot', 'src/pivot/index.ts'],
   ['xlcalc/table-styles', 'src/table-styles.ts'],
-  ['xlcalc/agent', 'src/agent.ts'],
   ['xlcalc/contract', 'src/contract.ts'],
 ]
 

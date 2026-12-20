@@ -100,7 +100,7 @@ describe('bundle size', () => {
     }
   }, 60_000)
 
-  it('password-protected workbooks are opt-in: no entry point except xlcalc/xlsx/crypto and xlcalc/agent loads @oxset/ooxml/crypto', async () => {
+  it('password-protected workbooks are opt-in: no entry point but xlcalc/xlsx/crypto loads a module of @oxset/ooxml/crypto', async () => {
     const isCrypto = (file: string) => file.includes('node_modules/@oxset/ooxml/dist/crypto/')
     const crypto = await minified('export * from ' + lib('xlsx-crypto.js'))
     expect(crypto.used.filter(isCrypto)).toEqual(expect.arrayContaining([expect.stringMatching(/\/crypto\/index\.js$/), expect.stringMatching(/\/crypto\/agile\.js$/)]))
@@ -108,8 +108,8 @@ describe('bundle size', () => {
       // every input of the metafile, those tree shaking left without a byte too: the entry does not even import the module
       const { loaded } = await minified('export * from ' + lib(entry))
       expect(loaded.filter(isCrypto), entry).toEqual([])
+      expect(loaded.filter(file => /\/agent(?:-core|-hash|-ops)?\.(?:ts|js)$/.test(file)), entry).toEqual([])
       expect(loaded.filter((file) => /\/xlsx-crypto\.(?:ts|js)$/.test(file)), entry).toEqual([])
-      expect(loaded.filter((file) => /\/agent\.(?:ts|js)$/.test(file)), entry).toEqual([])
     }
   }, 60_000)
 

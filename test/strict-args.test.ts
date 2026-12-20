@@ -19,6 +19,7 @@ import * as xlsxPrint from '../src/xlsx-print.js'
 import * as xlsxCharts from '../src/xlsx-charts.js'
 import * as xlsxDrawingml from '../src/xlsx-drawingml.js'
 import * as xlsxCrypto from '../src/xlsx-crypto.js'
+import * as agent from '../src/agent.js'
 import * as csv from '../src/csv.js'
 import * as locales from '../src/locales.js'
 import * as worker from '../src/worker/index.js'
@@ -27,7 +28,6 @@ import * as typedEntry from '../src/typed-entry.js'
 import * as regex from '../src/regex/index.js'
 import * as tableStyles from '../src/table-styles.js'
 import * as pivot from '../src/pivot/index.js'
-import * as agent from '../src/agent.js'
 import * as core from '../src/core.js'
 import * as groups from '../src/groups/index.js'
 import { ruRU } from '../src/locales/ru-RU.js'
@@ -156,6 +156,7 @@ describe('the functions of the package take no options they do not', () => {
     ['xlcalc/xlsx/charts', xlsxCharts, { readXlsxCharts: 2, resolveChartData: 2 }],
     ['xlcalc/xlsx/drawingml', xlsxDrawingml, { readXlsxDrawingMarkup: 2 }],
     ['xlcalc/xlsx/crypto', xlsxCrypto, { isEncryptedWorkbook: 1, inspectWorkbookEncryption: 2, decryptWorkbook: 2, encryptWorkbook: 2, readEncryptedXlsx: 3, readEncryptedXlsb: 3 }],
+    ['xlcalc/agent', agent, { getWorkbookOperations: 0, getWorkbookPatchSchema: 1, inspectWorkbook: 2, searchWorkbook: 3, readWorkbookRange: 2, createWorkbook: 1, previewWorkbookEdit: 3, editWorkbook: 3, verifyWorkbookEdit: 3, openWorkbookSession: 2 }],
     ['xlcalc/csv', csv, { readCsv: 2, writeCsv: 2 }],
     ['xlcalc/locales', locales, { loadLocale: 1 }],
     ['xlcalc/worker', worker, { createCalcPool: 1 }],
@@ -165,29 +166,10 @@ describe('the functions of the package take no options they do not', () => {
     // its engine is an object, which registerPivot takes
     ['xlcalc/pivot', pivot, {}],
     ['xlcalc/table-styles', tableStyles, { registerTableStyles: 0 }],
-    ['xlcalc/agent', agent, {
-      getWorkbookOperations: 0,
-      getWorkbookPatchSchema: 1,
-      createWorkbook: 1,
-      inspectWorkbook: 2,
-      readWorkbookRange: 3,
-      searchWorkbook: 3,
-      previewWorkbookEdit: 3,
-      editWorkbook: 3,
-      verifyWorkbookEdit: 3,
-      openWorkbookAgentSession: 2,
-      isEncryptedWorkbook: 1,
-      inspectWorkbookEncryption: 2,
-    }],
   ]
 
   /** The functions of the print and chart entries that read or write a file, and refuse by a rejected promise. */
-  const FILE_CALLS = new Set([
-    'readXlsWithConnections', 'readXlsxDrawings', 'readXlsxCharts', 'readXlsxDrawingMarkup',
-    'decryptWorkbook', 'encryptWorkbook', 'readEncryptedXlsx', 'readEncryptedXlsb',
-    'createWorkbook', 'inspectWorkbook', 'readWorkbookRange', 'searchWorkbook',
-    'previewWorkbookEdit', 'editWorkbook', 'verifyWorkbookEdit', 'openWorkbookAgentSession',
-  ])
+  const FILE_CALLS = new Set(['readXlsWithConnections', 'readXlsxDrawings', 'readXlsxCharts', 'readXlsxDrawingMarkup', 'decryptWorkbook', 'encryptWorkbook', 'readEncryptedXlsx', 'readEncryptedXlsb', 'inspectWorkbook', 'searchWorkbook', 'readWorkbookRange', 'createWorkbook', 'previewWorkbookEdit', 'editWorkbook', 'verifyWorkbookEdit', 'openWorkbookSession'])
 
   for (const [entry, mod, table] of FUNCTIONS)
     it(`${entry}: each function by its parameters, refusing an options object past them`, async () => {
@@ -224,43 +206,58 @@ describe('the functions of the package take no options they do not', () => {
     expect((await xlsx.readXlsx(data, { limits: { entryBytes: 1e6, totalBytes: 1e7 } })).book.sheets[0].cells.A2).toEqual({ formula: 'A1*21' })
   })
 
-  it('xlcalc/agent: WorkbookAgentSession methods and option objects refuse stray args and unknown keys', async () => {
-    const bytes = await agent.createWorkbook({ sheets: [{ name: 'S', cells: { A1: { value: 1 } } }] })
-    const info = await agent.inspectWorkbook(bytes)
-    const session = await agent.openWorkbookAgentSession(bytes)
-    const AGENT_SESSION: Record<string, number> = {
-      inspect: 0,
-      readRange: 1,
-      search: 1,
-      applyChanges: 2,
-      undo: 0,
-      redo: 0,
-      save: 1,
-      close: 0,
-    }
-    const own = Object.fromEntries(
-      Object.entries(session)
-        .filter(([, f]) => typeof f === 'function')
-        .map(([k, f]) => [k, (f as () => void).length]),
-    )
-    expect(own).toEqual(AGENT_SESSION)
-    for (const [name, max] of Object.entries(AGENT_SESSION)) {
-      if (name === 'close') continue
-      const call = (session as unknown as Record<string, (...a: unknown[]) => unknown>)[name]
-      const refused = `takes ${max} argument${max === 1 ? '' : 's'}, got an object as argument ${max + 1}`
-      if (name === 'save') await expect(call(...Array(max).fill(undefined), { table: 'T' }), name).rejects.toThrow(refused)
-      else expect(() => call(...Array(max).fill(undefined), { table: 'T' }), name).toThrow(refused)
-    }
-    expect(() => (session.close as (...a: unknown[]) => void)({ table: 'T' })).toThrow('close: takes 0 arguments, got an object as argument 1')
+  it('WorkbookSession methods and xlcalc/agent nested options refuse stray arguments and unknown fields', async () => {
+    const created = await agent.createWorkbook({
+      clock: CLOCK,
+      sheets: [{ name: 'S', cells: { A1: { value: 1 }, A2: { formula: 'A1*2' } } }],
+    })
+    const ws = await agent.openWorkbookSession(created.data, { clock: CLOCK })
+    try {
+      const AGENT_SESSION: Record<string, number> = {
+        inspect: 1,
+        readRange: 1,
+        search: 1,
+        preview: 2,
+        apply: 2,
+        undo: 0,
+        redo: 0,
+        save: 1,
+        close: 0,
+      }
+      const own = (o: object) => Object.fromEntries(Object.entries(o).filter(([, f]) => typeof f === 'function').map(([k, f]) => [k, (f as () => void).length]))
+      expect(own(ws)).toEqual(AGENT_SESSION)
 
-    await expect(agent.createWorkbook({ passwrod: 'x' } as never)).rejects.toThrow(InputError)
-    await expect(agent.inspectWorkbook(bytes, { passwrod: 'x' } as never)).rejects.toThrow(InputError)
-    await expect(agent.editWorkbook(bytes, { base: info.base, changes: [] }, { savePasswrod: 'x' } as never)).rejects.toThrow(InputError)
-    await expect(agent.verifyWorkbookEdit(bytes, bytes, { afterPasswrod: 'x' } as never)).rejects.toThrow(InputError)
-    await expect(agent.readWorkbookRange(bytes, { sheet: 'S', rnage: 'A1' } as never)).rejects.toThrow(InputError)
-    await expect(agent.searchWorkbook(bytes, { query: '1', shete: 'S' } as never)).rejects.toThrow(InputError)
-    await expect(session.save({ passwrod: 'x' } as never)).rejects.toThrow(InputError)
-    expect(() => session.applyChanges([], { baseRevsion: 0 } as never)).toThrow(InputError)
-    session.close()
+      for (const [name, max] of Object.entries(AGENT_SESSION)) {
+        const call = (ws as unknown as Record<string, (...a: unknown[]) => unknown>)[name]
+        const refused = `takes ${max} argument${max === 1 ? '' : 's'}, got an object as argument ${max + 1} (table is an option of toLocal and toInvariant)`
+        if (name === 'save') {
+          await expect(call(...Array(max).fill(undefined), { table: 'T' }), name).rejects.toThrow(new InputError(name, refused))
+          await expect(call(...Array(max).fill(undefined), () => 0), name).rejects.toBeInstanceOf(InputError)
+        } else {
+          expect(() => call(...Array(max).fill(undefined), { table: 'T' }), name).toThrow(new InputError(name, refused))
+          expect(() => call(...Array(max).fill(undefined), () => 0), name).toThrow(InputError)
+        }
+      }
+
+      // Unknown option fields on session methods
+      expect(() => ws.inspect({ bogus: true } as never)).toThrow(InputError)
+      expect(() => ws.readRange({ bogus: true } as never)).toThrow(InputError)
+      expect(() => ws.preview([], { bogus: true } as never)).toThrow(InputError)
+      expect(() => ws.apply([], { bogus: true } as never)).toThrow(InputError)
+      await expect(ws.save({ bogus: true } as never)).rejects.toBeInstanceOf(InputError)
+      await expect(ws.save({ encryption: { bogus: true } as never })).rejects.toBeInstanceOf(InputError)
+      await expect(ws.save({ encryption: { keyBits: 512 as never } })).rejects.toBeInstanceOf(InputError)
+    } finally {
+      ws.close()
+    }
+
+    // Nested options checked on top-level xlcalc/agent calls even for unencrypted books and recalculate: false
+    await expect(agent.inspectWorkbook(created.data, { recalculate: false, limits: { bad: 1 } as never })).rejects.toBeInstanceOf(InputError)
+    await expect(agent.inspectWorkbook(created.data, { recalculate: false, cryptoLimits: { bad: 1 } as never })).rejects.toBeInstanceOf(InputError)
+    await expect(agent.inspectWorkbook(created.data, { recalculate: false, clock: { now: 'not-a-date', seed: 1 } })).rejects.toBeInstanceOf(InputError)
+    await expect(agent.readWorkbookRange(created.data, { recalculate: false, cryptoLimits: { maxSpinCount: -1 } })).rejects.toBeInstanceOf(InputError)
+    await expect(agent.createWorkbook({ encryption: { scheme: 'standard' as never } })).rejects.toBeInstanceOf(InputError)
+    await expect(agent.editWorkbook(created.data, [], { encryption: { spinCount: -1 } })).rejects.toBeInstanceOf(InputError)
+    await expect(agent.verifyWorkbookEdit(created.data, created.data, { cryptoLimits: { maxPackageBytes: 0 } })).rejects.toBeInstanceOf(InputError)
   })
 })
