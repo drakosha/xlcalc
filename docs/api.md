@@ -15,6 +15,7 @@ examples are the [README](../README.md) and the other files of `docs/`. This fil
 - [`xlcalc/xlsx/print`](#xlcalcxlsxprint)
 - [`xlcalc/xlsx/charts`](#xlcalcxlsxcharts)
 - [`xlcalc/xlsx/drawingml`](#xlcalcxlsxdrawingml)
+- [`xlcalc/xlsx/crypto`](#xlcalcxlsxcrypto)
 - [`xlcalc/xls`](#xlcalcxls)
 - [`xlcalc/xls/connections`](#xlcalcxlsconnections)
 - [`xlcalc/xlsb`](#xlcalcxlsb)
@@ -1246,6 +1247,74 @@ function readXlsxDrawingMarkup(data: ArrayBuffer | Uint8Array<ArrayBufferLike>, 
 ```
 
 Read the drawing, theme, chart and related XML parts reachable in the workbook package.
+
+## xlcalc/xlsx/crypto
+
+Types: see [Types](#types).
+
+### <a id="xlcalcxlsxcrypto-cryptoerror"></a>`CryptoError`
+
+```ts
+class CryptoError extends Error
+```
+
+The refusal of `@oxset/ooxml/crypto`: its `code` says why ([`CryptoErrorCode`](#cryptoerrorcode)), as `WRONG_PASSWORD` for a wrong password.
+
+### <a id="xlcalcxlsxcrypto-decryptworkbook"></a>`decryptWorkbook`
+
+```ts
+function decryptWorkbook(data: ArrayBuffer | Uint8Array<ArrayBufferLike>, options: DecryptOptions): Promise<Uint8Array<ArrayBufferLike>>
+```
+
+The bytes of the ZIP package a password-protected workbook holds: an .xlsx, .xlsm or .xlsb file as it was before it
+was encrypted, for [`readXlsx`](#xlcalcxlsx-readxlsx), [`readXlsb`](#xlcalcxlsb-readxlsb), [`openKept`](#xlcalcxlsxkeep-openkept) or any other reader. A wrong password is refused by [`CryptoError`](#xlcalcxlsxcrypto-cryptoerror)
+with the code `WRONG_PASSWORD`, changed bytes by `INTEGRITY_FAILED`.
+
+### <a id="xlcalcxlsxcrypto-encryptworkbook"></a>`encryptWorkbook`
+
+```ts
+function encryptWorkbook(data: ArrayBuffer | Uint8Array<ArrayBufferLike>, options: EncryptOptions): Promise<Uint8Array<ArrayBufferLike>>
+```
+
+The bytes of an .xlsx, .xlsm or .xlsb file encrypted with a password, as Excel's "Encrypt with Password" saves them
+(Agile encryption, AES-256 and SHA-512 by default): the file [`writeXlsx`](#xlcalcxlsx-writexlsx) or [`writeKept`](#xlcalcxlsxkeep-writekept) gave, which Excel then opens
+only with the password.
+
+### <a id="xlcalcxlsxcrypto-inspectworkbookencryption"></a>`inspectWorkbookEncryption`
+
+```ts
+function inspectWorkbookEncryption(data: ArrayBuffer | Uint8Array<ArrayBufferLike>, limits?: DecryptLimits): EncryptionSummary
+```
+
+How a password-protected workbook is encrypted, read without its password: the scheme, the cipher, the key's length, the hash and the number of rounds.
+
+### <a id="xlcalcxlsxcrypto-isencryptedworkbook"></a>`isEncryptedWorkbook`
+
+```ts
+function isEncryptedWorkbook(data: ArrayBuffer | Uint8Array<ArrayBufferLike>): boolean
+```
+
+Whether the bytes are a password-protected workbook (or another password-protected Office file): an OLE compound file with encrypted contents. Reads no password and decrypts nothing.
+
+### <a id="xlcalcxlsxcrypto-readencryptedxlsb"></a>`readEncryptedXlsb`
+
+```ts
+function readEncryptedXlsb(data: ArrayBuffer | Uint8Array<ArrayBufferLike>, password: string, opts?: (ReadXlsxOptions & { cryptoLimits?: DecryptLimits | undefined; skipIntegrityCheck?: boolean | undefined; }) | undefined): Promise<XlsxRead>
+```
+
+Reads a password-protected .xlsb file as [`readXlsb`](#xlcalcxlsb-readxlsb) reads an unprotected one. `opts` takes [`readXlsb`](#xlcalcxlsb-readxlsb)'s options,
+`cryptoLimits` for decryption, and `skipIntegrityCheck`. A wrong password is refused by [`CryptoError`](#xlcalcxlsxcrypto-cryptoerror) with the code
+`WRONG_PASSWORD`.
+
+### <a id="xlcalcxlsxcrypto-readencryptedxlsx"></a>`readEncryptedXlsx`
+
+```ts
+function readEncryptedXlsx(data: ArrayBuffer | Uint8Array<ArrayBufferLike>, password: string, opts?: (ReadXlsxOptions & { cryptoLimits?: DecryptLimits | undefined; skipIntegrityCheck?: boolean | undefined; }) | undefined): Promise<XlsxRead>
+```
+
+Reads a password-protected .xlsx or .xlsm file as [`readXlsx`](#xlcalcxlsx-readxlsx) reads an unprotected one: the workbook, the values Excel
+stored, and what the workbook could not hold. `opts` takes [`readXlsx`](#xlcalcxlsx-readxlsx)'s options, `cryptoLimits` for decryption, and
+`skipIntegrityCheck`. A wrong password is refused by [`CryptoError`](#xlcalcxlsxcrypto-cryptoerror) with the code `WRONG_PASSWORD`.
 
 ## xlcalc/xls
 
@@ -3082,6 +3151,14 @@ interface CopyTextOptions {
 }
 ```
 
+### `CryptoErrorCode`
+
+Why a protected file was refused: `WRONG_PASSWORD`, `INTEGRITY_FAILED` (its bytes were changed), `UNSUPPORTED_ENCRYPTION`, `INVALID_CONTAINER` or `LIMIT_EXCEEDED`.
+
+```ts
+type CryptoErrorCode = 'INVALID_CONTAINER' | 'UNSUPPORTED_ENCRYPTION' | 'WRONG_PASSWORD' | 'INTEGRITY_FAILED' | 'LIMIT_EXCEEDED';
+```
+
 ### `CsvIssue`
 
 One thing lost or changed, and where: the sheet, and the cells it concerns.
@@ -3280,6 +3357,32 @@ The workbook's date system, as in [`BookInput.dateSystem`](#bookinput): 1900 wit
 ```ts
 interface DateSystemOptions {
   dateSystem?: DateSystem
+}
+```
+
+### `DecryptLimits`
+
+How large a protected file may be once decrypted, and how many rounds its password's key may take to derive.
+
+```ts
+interface DecryptLimits {
+    /** Maximum decrypted ZIP package size in bytes (defaults to 256 MiB). */
+    readonly maxPackageBytes?: number;
+    /** Maximum KDF iteration count to guard against CPU DoS (defaults to 1_000_000). */
+    readonly maxSpinCount?: number;
+}
+```
+
+### `DecryptOptions`
+
+The password of a protected file, the limits, and whether to skip the check that its bytes were not changed.
+
+```ts
+interface DecryptOptions {
+    readonly password: string;
+    readonly limits?: DecryptLimits;
+    /** Skip Agile HMAC integrity verification (defaults to false, i.e., verify strictly). */
+    readonly skipIntegrityCheck?: boolean;
 }
 ```
 
@@ -3489,6 +3592,49 @@ interface EditResult {
    * in `layout`.
    */
   fitted?: FittedRows[]
+}
+```
+
+### `EncryptionScheme`
+
+The kind of encryption of a file: `agile` (Excel 2010 and later), or `standard` (Excel 2007), which is read only.
+
+```ts
+type EncryptionScheme = 'agile' | 'standard';
+```
+
+### `EncryptionSummary`
+
+How a protected file is encrypted, read without its password: the scheme, cipher, key, hash and number of rounds.
+
+```ts
+interface EncryptionSummary {
+    readonly scheme: EncryptionScheme;
+    readonly versionMajor: number;
+    readonly versionMinor: number;
+    readonly cipherAlgorithm: 'AES';
+    readonly cipherChaining: 'CBC' | 'ECB';
+    readonly keyBits: KeyBits;
+    readonly hashAlgorithm: HashAlgorithm;
+    readonly spinCount: number;
+}
+```
+
+### `EncryptOptions`
+
+The password a file is encrypted with, and the key, hash and number of rounds of Agile encryption.
+
+```ts
+interface EncryptOptions {
+    readonly password: string;
+    /** Encryption scheme (defaults to `'agile'`; writing `'standard'` is not supported). */
+    readonly scheme?: 'agile';
+    /** AES key length in bits (defaults to `256`). */
+    readonly keyBits?: 128 | 256;
+    /** Hash algorithm for Agile KDF and HMAC (defaults to `'SHA512'`). */
+    readonly hashAlgorithm?: 'SHA256' | 'SHA512';
+    /** KDF spin count (defaults to `100_000`, matching Microsoft Office 2013+). */
+    readonly spinCount?: number;
 }
 ```
 

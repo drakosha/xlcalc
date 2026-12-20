@@ -71,6 +71,7 @@ A bundle includes only the entry points it imports. Sizes are for the browser, b
 | `xlcalc/xlsx/print` | lay out worksheet pages and drawings ([Worksheet printing](docs/xlsx-print.md)) | 67 KB (27) |
 | `xlcalc/xlsx/charts` | read chart data and resolve series against a session ([Chart data](docs/xlsx-print.md#chart-data)) | 68 KB (26) |
 | `xlcalc/xlsx/drawingml` | read typed drawing and chart declarations with source offsets ([Drawing and chart XML](docs/xlsx-print.md#drawing-and-chart-xml)) | 441 KB (68) |
+| `xlcalc/xlsx/crypto` | `readEncryptedXlsx`, `readEncryptedXlsb`, `decryptWorkbook`, `encryptWorkbook`: password-protected workbooks, which no other entry point bundles ([Password-protected workbooks](docs/xlsx.md#password-protected-workbooks)) | 374 KB (136), `encryptWorkbook` alone 20 KB (8) |
 | `xlcalc/xlsx/keep` | `openKept`, `writeKept`, `inspectKept`: a workbook written over the file it was read from, keeping its charts, pictures and everything else the workbook does not hold ([Writing over the original file](docs/xlsx-keep.md)) | 458 KB (171) |
 | `xlcalc/xls` | `readXls` reads legacy Excel workbooks, saved values and issues ([Reading xls](docs/xlsx.md#reading-xls)) | 386 KB (144) |
 | `xlcalc/xls/connections` | `readXlsWithConnections` also reads saved connection and OLAP definitions ([Reading XLS connections](docs/xlsx.md#reading-xls-connections)) | 392 KB (147) |

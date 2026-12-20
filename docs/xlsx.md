@@ -88,7 +88,7 @@ Pass the locale the user reading the messages has chosen. A file does not record
 
 `readXlsx` also takes `.xlsm` bytes. It reads worksheet data and saved values through the same SpreadsheetML reader. VBA projects appear as `macros` in `issues` and are never executed.
 
-Use [`readXls`](#reading-xls) for `.xls` and [`readXlsb`](#reading-xlsb) for `.xlsb`. A password-protected workbook causes an `InputError`. Any other file that is not a zip archive, a damaged archive (an entry cut short, two entries of one name, bytes that do not match their CRC-32), a part that is not valid XML because a character reference in it is past U+10FFFF, an encrypted file, a ZIP64 archive and a file without a workbook part cause errors. Data that is not bytes, such as the file's path, causes an `InputError` that says to pass the bytes.
+Use [`readXls`](#reading-xls) for `.xls` and [`readXlsb`](#reading-xlsb) for `.xlsb`. A password-protected workbook causes an `InputError`; read it with `xlcalc/xlsx/crypto` ([Password-protected workbooks](#password-protected-workbooks)). Any other file that is not a zip archive, a damaged archive (an entry cut short, two entries of one name, bytes that do not match their CRC-32), a part that is not valid XML because a character reference in it is past U+10FFFF, an encrypted file, a ZIP64 archive and a file without a workbook part cause errors. Data that is not bytes, such as the file's path, causes an `InputError` that says to pass the bytes.
 
 `opts.limits` bounds how large the file's parts may be once inflated: `entryBytes` for one part, 512 MiB by default; `totalBytes` for all parts read together, 1 GiB by default; and `ratio`, how many times its compressed size a part larger than 16 MiB may inflate to, not bounded unless given. A file beyond these limits causes an error, as a damaged file does. A host that reads files uploaded by users passes lower limits, and a ratio if it wants a small file refused before it inflates:
 
@@ -411,6 +411,25 @@ The tests compare paired files that Excel for Windows saved as xlsx and xlsb fro
 ### Printing from XLSB
 
 The reader puts worksheet print settings in `sheet.print`. Device-specific printer settings and pictures in headers or footers appear in `printIssues`. `writeXlsx` includes the settings in a new XLSX. See [Worksheet printing](xlsx-print.md) for editing and layout.
+
+## Password-protected workbooks
+
+A workbook Excel saved with "Encrypt with Password" is not a ZIP package but an OLE compound file that holds the package encrypted ([MS-OFFCRYPTO]). The `xlcalc/xlsx/crypto` subpath reads and writes such files through the shared `@oxset/ooxml/crypto`, with the web platform's Web Crypto and no other dependency. No other entry point imports it, so a host that never opens protected files does not bundle it (`test/bundle-size.test.ts` checks that the other entry points load no module of `@oxset/ooxml/crypto`).
+
+```js
+import { encryptWorkbook, readEncryptedXlsx } from 'xlcalc/xlsx/crypto'
+import { writeXlsx } from 'xlcalc/xlsx'
+
+const { data } = await writeXlsx({ book, result })
+const encrypted = await encryptWorkbook(data, { password: 'secret' }) // Excel asks for the password to open it
+const { book: back, cached, issues } = await readEncryptedXlsx(encrypted, 'secret')
+```
+
+- `readEncryptedXlsx(data, password, opts)` reads a protected .xlsx or .xlsm file and `readEncryptedXlsb(data, password, opts)` a protected .xlsb file, as `readXlsx` and `readXlsb` read unprotected ones. `opts` takes the readers' `locale` and `limits`, and `cryptoLimits` and `skipIntegrityCheck` for decryption.
+- `decryptWorkbook(data, { password })` gives the bytes of the package as they were before encryption, for `openKept` or any other reader; `encryptWorkbook(data, { password })` encrypts the bytes of an .xlsx, .xlsm or .xlsb file, `writeXlsx`'s or `writeKept`'s, as Excel 2013 and later do: Agile encryption with AES-256, SHA-512 and 100,000 rounds of the password's key by default (`keyBits`, `hashAlgorithm` and `spinCount` change them).
+- `isEncryptedWorkbook(data)` says whether the bytes are a protected file, and `inspectWorkbookEncryption(data)` how it is encrypted, both without the password.
+
+The password is taken as Office takes it, in UTF-16, so any characters, Cyrillic or emoji included, give the key Excel derives. Agile encryption (Excel 2010 and later) is read and written; Standard encryption (Excel 2007) is read only. A wrong password, a file whose bytes were changed (Agile encryption keeps an HMAC of them), an unsupported encryption, a damaged compound file and a file over the limits are refused by `CryptoError`, with the codes `WRONG_PASSWORD`, `INTEGRITY_FAILED`, `UNSUPPORTED_ENCRYPTION`, `INVALID_CONTAINER` and `LIMIT_EXCEEDED`. `cryptoLimits.maxPackageBytes` bounds the decrypted package (256 MiB by default) and `cryptoLimits.maxSpinCount` the rounds a file may ask for (1,000,000 by default), so that a file uploaded by a user costs bounded memory and time. Arguments of the wrong shape, and options a call does not take, cause an `InputError`. A sheet's protection with a password is a different thing, a part of the workbook, read and written as [Protection](#protection) describes.
 
 ## Writing
 

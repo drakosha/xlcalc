@@ -23,6 +23,7 @@ export const ENTRIES: readonly [string, string][] = [
   ['xlcalc/xlsx/print', 'src/xlsx-print.ts'],
   ['xlcalc/xlsx/charts', 'src/xlsx-charts.ts'],
   ['xlcalc/xlsx/drawingml', 'src/xlsx-drawingml.ts'],
+  ['xlcalc/xlsx/crypto', 'src/xlsx-crypto.ts'],
   ['xlcalc/xls', 'src/xls.ts'],
   ['xlcalc/xls/connections', 'src/xls-connections.ts'],
   ['xlcalc/xlsb', 'src/xlsb.ts'],
@@ -59,8 +60,13 @@ function unwrapped(symbol: ts.Symbol, checker: ts.TypeChecker): ts.Symbol {
   return inner ? unwrapped(inner.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(inner) : inner, checker) : symbol
 }
 
-/** A symbol's comment: its text and its tags but the internal ones; a wrapper's without one of its own, the wrapped function's. */
-function commentOf(symbol: ts.Symbol, checker: ts.TypeChecker, signature?: ts.Signature): string {
+/**
+ * A symbol's comment: its text and its tags but the internal ones; a wrapper's without one of its own, the wrapped
+ * function's; one another package declares, the comment of the entry's re-export (`alias`) when it has one.
+ */
+function commentOf(symbol: ts.Symbol, checker: ts.TypeChecker, signature?: ts.Signature, alias?: ts.Symbol): string {
+  const foreign = !!symbol.declarations?.length && symbol.declarations.every((d) => d.getSourceFile().fileName.includes('/node_modules/'))
+  if (alias && alias !== symbol && foreign && alias.getDocumentationComment(checker).length) return commentOf(alias, checker)
   const inner = !symbol.getDocumentationComment(checker).length && wrapped(symbol, checker)
   if (inner) return commentOf(inner.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(inner) : inner, checker, signature)
   const parts = symbol.getDocumentationComment(checker)
@@ -84,6 +90,7 @@ interface Item {
   name: string
   section: string
   key: string
+  alias: ts.Symbol
 }
 
 export function apiReference(): string {
@@ -107,7 +114,7 @@ export function apiReference(): string {
     for (const exported of exports) {
       const symbol = exported.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(exported) : exported
       if (isType(symbol)) {
-        if (!types.has(symbol)) types.set(symbol, { name: exported.name, section: entry, key: exported.name })
+        if (!types.has(symbol)) types.set(symbol, { name: exported.name, section: entry, key: exported.name, alias: exported })
         continue
       }
       const where = described.get(unwrapped(symbol, checker))
@@ -123,7 +130,7 @@ export function apiReference(): string {
       const signatures = type.getCallSignatures()
       if (symbol.flags & ts.SymbolFlags.Class && decl && ts.isClassDeclaration(decl)) {
         lines.push('```ts', `class ${exported.name}${decl.heritageClauses ? ' ' + decl.heritageClauses.map((h) => h.getText()).join(' ') : ''}`, '```', '')
-        const text = commentOf(symbol, checker)
+        const text = commentOf(symbol, checker, undefined, exported)
         if (text) lines.push(text, '')
         continue
       }
@@ -149,7 +156,7 @@ export function apiReference(): string {
   out.push(toc.join('\n'), '', ...sections, '## Types', '')
   for (const [symbol, item] of [...types].sort((a, b) => a[1].name.localeCompare(b[1].name))) {
     out.push(`### \`${item.name}\``, '')
-    const text = commentOf(symbol, checker)
+    const text = commentOf(symbol, checker, undefined, item.alias)
     if (text) out.push(text, '')
     const decl = symbol.declarations?.find((d) => ts.isInterfaceDeclaration(d) || ts.isTypeAliasDeclaration(d))
     if (decl) out.push('```ts', declarationText(decl), '```', '')

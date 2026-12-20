@@ -86,6 +86,10 @@
       "types": "./dist/xlsx-drawingml.d.ts",
       "default": "./dist/xlsx-drawingml.js"
     },
+    "./xlsx/crypto": {
+      "types": "./dist/xlsx-crypto.d.ts",
+      "default": "./dist/xlsx-crypto.js"
+    },
     "./xlsx/print": {
       "types": "./dist/xlsx-print.d.ts",
       "default": "./dist/xlsx-print.js"

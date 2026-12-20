@@ -10,11 +10,12 @@ import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { libUrl } from './fixtures/target.js'
 
-/** The minified bundle of `contents` (imports of the build under test) and the files it took code from. */
-async function minified(contents: string): Promise<{ bytes: number; used: string[] }> {
+/** The minified bundle of `contents` (imports of the build under test), the files it took code from, and every file it loaded, code taken or not. */
+async function minified(contents: string): Promise<{ bytes: number; used: string[]; loaded: string[] }> {
   const r = await build({ stdin: { contents, loader: 'ts', resolveDir: fileURLToPath(new URL('..', import.meta.url)) }, bundle: true, minify: true, format: 'esm', platform: 'browser', target: 'es2020', preserveSymlinks: true, write: false, metafile: true, logLevel: 'silent' })
-  const used = Object.entries(Object.values(r.metafile.outputs)[0].inputs).flatMap(([f, v]) => (v.bytesInOutput > 0 ? [f] : []))
-  return { bytes: r.outputFiles[0].contents.length, used }
+  const inputs = Object.entries(Object.values(r.metafile.outputs)[0].inputs)
+  const used = inputs.flatMap(([f, v]) => (v.bytesInOutput > 0 ? [f] : []))
+  return { bytes: r.outputFiles[0].contents.length, used, loaded: inputs.map(([f]) => f) }
 }
 
 const lib = (file: string) => JSON.stringify(fileURLToPath(libUrl(file)))
@@ -96,6 +97,18 @@ describe('bundle size', () => {
     for (const entry of ['xlsx-charts.js', 'xlsx-print.js']) {
       const { used } = await minified('export * from ' + lib(entry))
       expect(hasSchema(used), entry).toBe(false)
+    }
+  }, 60_000)
+
+  it('password-protected workbooks are opt-in: no entry point but xlcalc/xlsx/crypto loads a module of @oxset/ooxml/crypto', async () => {
+    const isCrypto = (file: string) => file.includes('node_modules/@oxset/ooxml/dist/crypto/')
+    const crypto = await minified('export * from ' + lib('xlsx-crypto.js'))
+    expect(crypto.used.filter(isCrypto)).toEqual(expect.arrayContaining([expect.stringMatching(/\/crypto\/index\.js$/), expect.stringMatching(/\/crypto\/agile\.js$/)]))
+    for (const entry of ['index.js', 'core.js', 'xlsx.js', 'xlsx-keep.js', 'xls.js', 'xls-connections.js', 'xlsb.js', 'xlsx-print.js', 'xlsx-charts.js', 'xlsx-drawingml.js', 'csv.js']) {
+      // every input of the metafile, those tree shaking left without a byte too: the entry does not even import the module
+      const { loaded } = await minified('export * from ' + lib(entry))
+      expect(loaded.filter(isCrypto), entry).toEqual([])
+      expect(loaded.filter((file) => /\/xlsx-crypto\.(?:ts|js)$/.test(file)), entry).toEqual([])
     }
   }, 60_000)
 
