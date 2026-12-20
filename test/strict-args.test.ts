@@ -223,4 +223,44 @@ describe('the functions of the package take no options they do not', () => {
     expect(() => toLocal('SUM(A1)', ruRU, { limits: {} } as never)).toThrow('(limits is an option of compute, createSession, the calculators and readXlsx)')
     expect((await xlsx.readXlsx(data, { limits: { entryBytes: 1e6, totalBytes: 1e7 } })).book.sheets[0].cells.A2).toEqual({ formula: 'A1*21' })
   })
+
+  it('xlcalc/agent: WorkbookAgentSession methods and option objects refuse stray args and unknown keys', async () => {
+    const bytes = await agent.createWorkbook({ sheets: [{ name: 'S', cells: { A1: { value: 1 } } }] })
+    const info = await agent.inspectWorkbook(bytes)
+    const session = await agent.openWorkbookAgentSession(bytes)
+    const AGENT_SESSION: Record<string, number> = {
+      inspect: 0,
+      readRange: 1,
+      search: 1,
+      applyChanges: 2,
+      undo: 0,
+      redo: 0,
+      save: 1,
+      close: 0,
+    }
+    const own = Object.fromEntries(
+      Object.entries(session)
+        .filter(([, f]) => typeof f === 'function')
+        .map(([k, f]) => [k, (f as () => void).length]),
+    )
+    expect(own).toEqual(AGENT_SESSION)
+    for (const [name, max] of Object.entries(AGENT_SESSION)) {
+      if (name === 'close') continue
+      const call = (session as unknown as Record<string, (...a: unknown[]) => unknown>)[name]
+      const refused = `takes ${max} argument${max === 1 ? '' : 's'}, got an object as argument ${max + 1}`
+      if (name === 'save') await expect(call(...Array(max).fill(undefined), { table: 'T' }), name).rejects.toThrow(refused)
+      else expect(() => call(...Array(max).fill(undefined), { table: 'T' }), name).toThrow(refused)
+    }
+    expect(() => (session.close as (...a: unknown[]) => void)({ table: 'T' })).toThrow('close: takes 0 arguments, got an object as argument 1')
+
+    await expect(agent.createWorkbook({ passwrod: 'x' } as never)).rejects.toThrow(InputError)
+    await expect(agent.inspectWorkbook(bytes, { passwrod: 'x' } as never)).rejects.toThrow(InputError)
+    await expect(agent.editWorkbook(bytes, { base: info.base, changes: [] }, { savePasswrod: 'x' } as never)).rejects.toThrow(InputError)
+    await expect(agent.verifyWorkbookEdit(bytes, bytes, { afterPasswrod: 'x' } as never)).rejects.toThrow(InputError)
+    await expect(agent.readWorkbookRange(bytes, { sheet: 'S', rnage: 'A1' } as never)).rejects.toThrow(InputError)
+    await expect(agent.searchWorkbook(bytes, { query: '1', shete: 'S' } as never)).rejects.toThrow(InputError)
+    await expect(session.save({ passwrod: 'x' } as never)).rejects.toThrow(InputError)
+    expect(() => session.applyChanges([], { baseRevsion: 0 } as never)).toThrow(InputError)
+    session.close()
+  })
 })

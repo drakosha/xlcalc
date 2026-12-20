@@ -3260,6 +3260,8 @@ interface CreateWorkbookOptions {
   font?: BookInput['font']
   /** Fixed clock for deterministic initial calculation. */
   clock?: Clock
+  /** Limits applied to initial formula calculation. */
+  calcLimits?: CalcLimits
   /** When set, encrypt the output workbook with this password. */
   password?: string
   /** Additional Agile encryption options used when `password` is set. */
@@ -3723,6 +3725,8 @@ interface EditWorkbookOptions extends WorkbookAgentOpenOptions {
   fallbackRewrite?: boolean
   /** Encrypt the output workbook with this password. */
   savePassword?: string
+  /** Explicitly allow saving an encrypted workbook without a password (plaintext output). Defaults to `false`. */
+  allowDecryptSave?: boolean
   /** Additional Agile encryption options used when `savePassword` is set. */
   encryptOptions?: Omit<EncryptOptions, 'password'>
 }
@@ -8895,6 +8899,8 @@ Options for saving a stateful [`WorkbookAgentSession`](#workbookagentsession).
 interface WorkbookAgentSaveOptions {
   /** Encrypt the output workbook with this password. */
   password?: string
+  /** Explicitly allow saving an encrypted workbook without a password (plaintext output). Defaults to `false`. */
+  allowDecryptSave?: boolean
   /** Store updated cached formula values even when nothing else changed (default `true`). */
   writeValues?: boolean
   /** Fall back to full `writeXlsx` rewrite when `writeKept` throws `KeptRefusal` (default `false`). */
@@ -8921,13 +8927,15 @@ interface WorkbookAgentSession {
   /** Searches cells in the current workbook state. */
   search(query: SearchWorkbookQuery): WorkbookSearchResult
   /** Applies a sequence of operations atomically; throws and rolls back on failure. */
-  applyChanges(ops: WorkbookAgentOp[]): WorkbookAgentApplyResult
+  applyChanges(ops: WorkbookAgentOp[], options?: EditOptions): WorkbookAgentApplyResult
   /** Undoes the most recent `applyChanges` call; returns `true` if undone. */
   undo(): boolean
   /** Redoes the most recently undone `applyChanges` call; returns `true` if redone. */
   redo(): boolean
   /** Saves the current workbook state over the original bytes (preserving unsupported parts). */
   save(options?: WorkbookAgentSaveOptions): Promise<WorkbookEditResult>
+  /** Closes the session and releases its in-memory state and undo history. */
+  close(): void
 }
 ```
 
@@ -9161,16 +9169,33 @@ interface WorkbookTableStyles {
 }
 ```
 
+### `WorkbookVerifyDiagnostic`
+
+Verification-level diagnostic reported when a workbook fails to open or fails an encryption check.
+
+```ts
+interface WorkbookVerifyDiagnostic {
+  /** Discriminant distinguishing verification-level failures from cell/name calculation diagnostics. */
+  kind: 'verify'
+  /** Which workbook side failed (`before` or `after`). */
+  side: 'before' | 'after'
+  /** Machine-readable diagnostic code. */
+  code: 'open_failed' | 'unencrypted_after'
+  /** Human-readable description of the verification failure. */
+  message: string
+}
+```
+
 ### `WorkbookVerifyResult`
 
 Verification report comparing a workbook before and after an edit.
 
 ```ts
 interface WorkbookVerifyResult {
-  /** True when there are no new formula errors and no cached-vs-computed mismatches. */
+  /** True when there are no new formula errors, no cached-vs-computed mismatches, and no verification failures. */
   ok: boolean
-  /** Diagnostics from recalculating the after workbook. */
-  diagnostics: Diagnostic[]
+  /** Diagnostics from recalculating the after workbook, plus any verification-level failures. */
+  diagnostics: (Diagnostic | WorkbookVerifyDiagnostic)[]
   /** SHA-256 hex digest of `beforeData`. */
   beforeBase: string
   /** SHA-256 hex digest of `afterData`. */

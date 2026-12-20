@@ -4,6 +4,8 @@
  * stale-base and invalid-patch refusal), verification, and stateful agent sessions.
  */
 import { describe, expect, it } from 'vitest'
+import { CalcError } from '../src/index.js'
+import { writeXlsx } from '../src/xlsx.js'
 import {
   CryptoError,
   InputError,
@@ -307,5 +309,278 @@ describe('xlcalc/agent', () => {
     expect(saved.changed).toBe(true)
     expect(saved.strategy).toBe('keep')
     expect((await inspectWorkbook(saved.bytes)).names.map((n) => n.name)).toEqual(['K'])
+    session.close()
+  })
+
+  it('rolls back mixed batches cleanly past 100 steps and undoes/redoes atomically', async () => {
+    const bytes = await createWorkbook({
+      sheets: [{ name: 'Main', cells: { A1: { value: 0 }, B1: { formula: 'A1*2' } } }],
+    })
+    const session = await openWorkbookAgentSession(bytes)
+    for (let i = 1; i <= 105; i++) {
+      session.applyChanges([{ op: 'setCells', edits: [{ sheet: 'Main', cell: 'A1', input: { value: i } }] }])
+    }
+    expect(session.readRange({ sheet: 'Main', range: 'A1:B1', fields: ['value'] }).cells.map((c) => c.value)).toEqual([105, 210])
+
+    // Failing mixed batch after 105 steps must roll back 100% of cell and structure changes
+    expect(() =>
+      session.applyChanges([
+        { op: 'setCells', edits: [{ sheet: 'Main', cell: 'A1', input: { value: 999 } }] },
+        { op: 'insertSheet', name: 'TempSheet' },
+        { op: 'deleteSheet', sheet: 'DoesNotExist' },
+      ]),
+    ).toThrow(InputError)
+
+    expect(session.readRange({ sheet: 'Main', range: 'A1:B1', fields: ['value'] }).cells.map((c) => c.value)).toEqual([105, 210])
+    expect(session.inspect().sheets.map((s) => s.name)).toEqual(['Main'])
+
+    // Undo all 105 batches atomically back to 0
+    for (let i = 104; i >= 0; i--) {
+      expect(session.undo()).toBe(true)
+      expect(session.readRange({ sheet: 'Main', range: 'A1:A1', fields: ['value'] }).cells[0].value).toBe(i)
+    }
+    expect(session.undo()).toBe(false)
+
+    // Redo back to 105
+    for (let i = 1; i <= 105; i++) {
+      expect(session.redo()).toBe(true)
+    }
+    expect(session.readRange({ sheet: 'Main', range: 'A1:B1', fields: ['value'] }).cells.map((c) => c.value)).toEqual([105, 210])
+    expect(session.redo()).toBe(false)
+    session.close()
+  })
+
+  it('keeps redo stack intact when a mixed batch fails after undo()', async () => {
+    const bytes = await createWorkbook({
+      sheets: [{ name: 'Main', cells: { A1: { value: 1 } } }],
+    })
+    const session = await openWorkbookAgentSession(bytes)
+    session.applyChanges([
+      { op: 'setCells', edits: [{ sheet: 'Main', cell: 'A1', input: { value: 10 } }] },
+      { op: 'insertSheet', name: 'AddedByA' },
+    ])
+    expect(session.undo()).toBe(true)
+    expect(session.readRange({ sheet: 'Main', range: 'A1:A1', fields: ['value'] }).cells[0].value).toBe(1)
+    expect(session.inspect().sheets.map((s) => s.name)).toEqual(['Main'])
+
+    const revBeforeFail = session.revision
+    expect(() =>
+      session.applyChanges([
+        { op: 'setCells', edits: [{ sheet: 'Main', cell: 'A1', input: { value: 777 } }] },
+        { op: 'deleteSheet', sheet: 'MissingSheet' },
+      ]),
+    ).toThrow(InputError)
+
+    expect(session.revision).toBe(revBeforeFail)
+    expect(session.readRange({ sheet: 'Main', range: 'A1:A1', fields: ['value'] }).cells[0].value).toBe(1)
+
+    // Redo must restore A (10 + AddedByA), never the failed B_ok (777)
+    expect(session.redo()).toBe(true)
+    expect(session.readRange({ sheet: 'Main', range: 'A1:A1', fields: ['value'] }).cells[0].value).toBe(10)
+    expect(session.inspect().sheets.map((s) => s.name)).toEqual(['Main', 'AddedByA'])
+    session.close()
+  })
+
+  it('detects new #CYCLE! errors, missing cached <v> values, corrupt workbooks, and unencrypted afterPassword in verifyWorkbookEdit', async () => {
+    const before = await createWorkbook({
+      sheets: [{ name: 'S1', cells: { A1: { value: 5 }, B1: { formula: 'A1*2' } } }],
+    })
+    const info = await inspectWorkbook(before)
+
+    // Introduce a circular reference
+    const cyclic = await editWorkbook(before, {
+      base: info.base,
+      changes: [
+        {
+          op: 'setCells',
+          edits: [
+            { sheet: 'S1', cell: 'A1', input: { formula: 'B1+1' } },
+            { sheet: 'S1', cell: 'B1', input: { formula: 'A1+1' } },
+          ],
+        },
+      ],
+    })
+    const cycleInspect = await inspectWorkbook(cyclic.bytes)
+    expect(cycleInspect.sheets[0].errorCount).toBe(2)
+
+    const cycleVerify = await verifyWorkbookEdit(before, cyclic.bytes)
+    expect(cycleVerify.ok).toBe(false)
+    expect(cycleVerify.afterSheets[0].errorCount).toBe(2)
+    expect(cycleVerify.newErrors.map((e) => `${e.cell}:${e.code}`).sort()).toEqual(['A1:CYCLE', 'B1:CYCLE'])
+    expect(cycleVerify.newErrors[0].error).toBe('#CYCLE!')
+
+    // Workbook with omitted cached <v> tags
+    const noCache = await writeXlsx(
+      { book: { sheets: [{ name: 'S1', cells: { A1: { value: 5 }, B1: { formula: 'A1*2' } } }] } },
+      { values: 'omit' },
+    )
+    const missingCacheVerify = await verifyWorkbookEdit(before, noCache.data)
+    expect(missingCacheVerify.ok).toBe(false)
+    expect(missingCacheVerify.cachedMismatches).toEqual([
+      { sheet: 'S1', cell: 'B1', cached: null, computed: 10 },
+    ])
+
+    // Corrupt afterData returns structured { ok: false } instead of throwing
+    const corrupt = new Uint8Array([0x01, 0x02, 0x03, 0x04])
+    const corruptVerify = await verifyWorkbookEdit(before, corrupt)
+    expect(corruptVerify.ok).toBe(false)
+    expect(corruptVerify.beforeSheets.length).toBe(1)
+    expect(corruptVerify.afterSheets).toEqual([])
+    expect(corruptVerify.diagnostics.some((d) => d.kind === 'verify' && d.side === 'after' && d.code === 'open_failed')).toBe(true)
+
+    // afterPassword on plaintext afterData sets ok: false with diagnostic
+    const plainAfterVerify = await verifyWorkbookEdit(before, before, { afterPassword: 'expected-secret' })
+    expect(plainAfterVerify.ok).toBe(false)
+    expect(plainAfterVerify.diagnostics.some((d) => d.kind === 'verify' && d.side === 'after' && d.code === 'unencrypted_after')).toBe(true)
+  })
+
+  it('rejects reserved carrier names case-insensitively, validates setNames shapes, and exposes accurate schemas', async () => {
+    const schema = getWorkbookPatchSchema(['setNames', 'patchCells']) as {
+      $defs: {
+        setNames: { properties: { names: { items: { properties: Record<string, unknown> } } } }
+        patchCells: { properties: { patches: { items: { oneOf?: unknown[] } } } }
+      }
+    }
+    expect('comment' in schema.$defs.setNames.properties.names.items.properties).toBe(false)
+    expect(schema.$defs.patchCells.properties.patches.items.oneOf).toEqual([
+      { required: ['cell'] },
+      { required: ['range'] },
+    ])
+
+    const bytes = await createWorkbook({
+      sheets: [{ name: 'S1', cells: { A1: { value: 1 } } }],
+    })
+    const info = await inspectWorkbook(bytes)
+
+    // Case-insensitive and unhidden global carrier names must be rejected
+    await expect(
+      editWorkbook(bytes, {
+        base: info.base,
+        changes: [{ op: 'setNames', names: [{ name: '_XLCALC.KEEP.spoof', ref: '1' }] }],
+      }),
+    ).rejects.toThrow(InputError)
+
+    await expect(
+      editWorkbook(bytes, {
+        base: info.base,
+        changes: [{ op: 'setNames', names: [{ name: '_xlcalc.keep.unhidden', ref: '1', hidden: false }] }],
+      }),
+    ).rejects.toThrow(InputError)
+
+    // Invalid types and extra keys in setNames throw InputError (never raw TypeError)
+    await expect(
+      editWorkbook(bytes, {
+        base: info.base,
+        changes: [{ op: 'setNames', names: 'not-an-array' as never }],
+      }),
+    ).rejects.toThrow(InputError)
+
+    await expect(
+      editWorkbook(bytes, {
+        base: info.base,
+        changes: [{ op: 'setNames', names: [{ name: 'Ok', ref: '1', comment: 'bad' } as never] }],
+      }),
+    ).rejects.toThrow(InputError)
+
+    await expect(
+      editWorkbook(bytes, {
+        base: info.base,
+        changes: [{ op: 'setNames', names: [], extra: 1 } as never],
+      }),
+    ).rejects.toThrow(InputError)
+
+    // Sheet-scoped names are not system carriers and remain visible in inspectWorkbook
+    const localEdit = await editWorkbook(bytes, {
+      base: info.base,
+      changes: [{ op: 'setNames', names: [{ name: '_xlcalc.keep.local', ref: '42', scope: 'S1', hidden: true }] }],
+    })
+    const localInfo = await inspectWorkbook(localEdit.bytes)
+    expect(localInfo.names.map((n) => `${n.scope}!${n.name}`)).toEqual(['S1!_xlcalc.keep.local'])
+  })
+
+  it('supports setLayout AutoFit (fit: true) in editWorkbook and openWorkbookAgentSession', async () => {
+    const bytes = await createWorkbook({
+      sheets: [{ name: 'S1', cells: { A1: { value: 'A very long header text for AutoFit' } } }],
+    })
+    const info = await inspectWorkbook(bytes)
+
+    const edited = await editWorkbook(bytes, {
+      base: info.base,
+      changes: [
+        { op: 'setCells', edits: [{ sheet: 'S1', cell: 'B1', input: { value: 'Another wide column value' } }] },
+        { op: 'setLayout', edits: [{ sheet: 'S1', columns: 'A:B', fit: true }, { sheet: 'S1', rows: '1', fit: true }] },
+      ],
+    })
+    expect(edited.changed).toBe(true)
+
+    const session = await openWorkbookAgentSession(bytes)
+    const applied = session.applyChanges([
+      { op: 'setLayout', edits: [{ sheet: 'S1', columns: 'A', fit: true }] },
+    ])
+    expect(applied.layout).toContain('S1')
+    session.close()
+  })
+
+  it('prevents silent encryption downgrade, rejects option typos and encryptOptions.password, and guards buffer mutation, baseRevision, and close()', async () => {
+    const plain = await createWorkbook({
+      sheets: [{ name: 'S1', cells: { A1: { value: 1 } } }],
+      calcLimits: { formulas: 100 },
+    })
+    const encrypted = await createWorkbook({
+      password: 'top-secret',
+      encryptOptions: { spinCount: 1000 },
+      sheets: [{ name: 'S1', cells: { A1: { value: 1 } } }],
+    })
+    const encInfo = await inspectWorkbook(encrypted, { password: 'top-secret' })
+
+    // Typos and password override inside encryptOptions must throw InputError
+    await expect(
+      editWorkbook(encrypted, { base: encInfo.base, changes: [] }, { password: 'top-secret', savePasswrod: 'typo' } as never),
+    ).rejects.toThrow(InputError)
+
+    await expect(
+      createWorkbook({ password: 'a', encryptOptions: { password: 'b' } as never }),
+    ).rejects.toThrow(InputError)
+
+    // Silent encryption downgrade refused by default
+    await expect(
+      editWorkbook(encrypted, { base: encInfo.base, changes: [] }, { password: 'top-secret' }),
+    ).rejects.toThrow(InputError)
+
+    // Explicit allowDecryptSave: true permits saving unencrypted
+    const decryptedEdit = await editWorkbook(
+      encrypted,
+      { base: encInfo.base, changes: [{ op: 'setCells', edits: [{ sheet: 'S1', cell: 'A1', input: { value: 2 } }] }] },
+      { password: 'top-secret', allowDecryptSave: true },
+    )
+    expect(isEncryptedWorkbook(decryptedEdit.bytes)).toBe(false)
+
+    // Same protection in openWorkbookAgentSession.save()
+    const encSession = await openWorkbookAgentSession(encrypted, { password: 'top-secret' })
+    await expect(encSession.save()).rejects.toThrow(InputError)
+    const decSaved = await encSession.save({ allowDecryptSave: true })
+    expect(isEncryptedWorkbook(decSaved.bytes)).toBe(false)
+    encSession.close()
+
+    // Mutating caller buffer after opening session must not corrupt save()
+    const mutableBuf = plain.slice()
+    const session = await openWorkbookAgentSession(mutableBuf)
+    mutableBuf.fill(0)
+    session.applyChanges([{ op: 'setCells', edits: [{ sheet: 'S1', cell: 'A1', input: { value: 42 } }] }], { baseRevision: 0 })
+    expect(() =>
+      session.applyChanges([{ op: 'setCells', edits: [{ sheet: 'S1', cell: 'A1', input: { value: 43 } }] }], { baseRevision: 0 }),
+    ).toThrow(CalcError)
+    const savedAfterMutation = await session.save()
+    expect(savedAfterMutation.strategy).toBe('keep')
+    expect((await readWorkbookRange(savedAfterMutation.bytes, { sheet: 'S1', range: 'A1:A1', fields: ['value'] })).cells[0].value).toBe(42)
+
+    // Use-after-close throws CalcError('closed')
+    session.close()
+    session.close() // idempotent
+    expect(() => session.inspect()).toThrow(CalcError)
+    expect(() => session.applyChanges([])).toThrow(CalcError)
+    expect(() => session.undo()).toThrow(CalcError)
+    expect(() => session.redo()).toThrow(CalcError)
+    await expect(session.save()).rejects.toThrow(CalcError)
   })
 })

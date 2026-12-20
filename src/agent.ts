@@ -7,11 +7,14 @@
  * Engine calls are imported from `./index.js` so standalone consumers get all formula functions.
  */
 import {
+  CalcError,
   InputError,
   colLetters,
   compute,
   createSession,
   errorText,
+  parseCell,
+  parseRange,
   sameValue,
   type AddressMove,
   type Book,
@@ -19,12 +22,15 @@ import {
   type CalcLimits,
   type CellChange,
   type CellReadField,
+  type CellResult,
   type CellStyle,
   type CellValue,
   type Clock,
   type ComputeResult,
   type Diagnostic,
+  type EditOptions,
   type ErrorCode,
+  type LayoutEdit,
   type NameInput,
   type RangeRef,
   type ReadCell,
@@ -33,8 +39,8 @@ import {
   type SheetInput,
   type StructureOp,
 } from './index.js'
-import { strict } from './strict-args.js'
-import { writeXlsx, type XlsxIssue, type XlsxLimits } from './xlsx.js'
+import { strict, strictMethods } from './strict-args.js'
+import { readXlsx, writeXlsx, type XlsxIssue, type XlsxLimits, type XlsxRead } from './xlsx.js'
 import { KeptRefusal, openKept, writeKept, type KeptRefusalCode } from './xlsx-keep.js'
 import {
   CryptoError,
@@ -49,6 +55,12 @@ import {
 } from './xlsx-crypto.js'
 import { fileBytes } from './xlsx/read/book.js'
 import { CARRIER_PREFIX } from './xlsx/write/book.js'
+import { checkNames } from './input.js'
+import { array, checkBoolean, checkNumber, checkString, isObject, object, onlyKeys, onlyOptions } from './input/basic.js'
+import { checkBase } from './session/answer.js'
+import { snapshotBook } from './session/snapshot.js'
+import { run } from './exec/budget.js'
+import { layerOf } from './looks/sheet.js'
 import type { Locale } from './locale/types.js'
 
 declare const crypto: {
@@ -170,6 +182,8 @@ export interface CreateWorkbookOptions {
   font?: BookInput['font']
   /** Fixed clock for deterministic initial calculation. */
   clock?: Clock
+  /** Limits applied to initial formula calculation. */
+  calcLimits?: CalcLimits
   /** When set, encrypt the output workbook with this password. */
   password?: string
   /** Additional Agile encryption options used when `password` is set. */
@@ -351,6 +365,8 @@ export interface EditWorkbookOptions extends WorkbookAgentOpenOptions {
   fallbackRewrite?: boolean
   /** Encrypt the output workbook with this password. */
   savePassword?: string
+  /** Explicitly allow saving an encrypted workbook without a password (plaintext output). Defaults to `false`. */
+  allowDecryptSave?: boolean
   /** Additional Agile encryption options used when `savePassword` is set. */
   encryptOptions?: Omit<EncryptOptions, 'password'>
 }
@@ -421,12 +437,24 @@ export interface WorkbookCachedMismatch {
   computed: CellValue
 }
 
+/** Verification-level diagnostic reported when a workbook fails to open or fails an encryption check. */
+export interface WorkbookVerifyDiagnostic {
+  /** Discriminant distinguishing verification-level failures from cell/name calculation diagnostics. */
+  kind: 'verify'
+  /** Which workbook side failed (`before` or `after`). */
+  side: 'before' | 'after'
+  /** Machine-readable diagnostic code. */
+  code: 'open_failed' | 'unencrypted_after'
+  /** Human-readable description of the verification failure. */
+  message: string
+}
+
 /** Verification report comparing a workbook before and after an edit. */
 export interface WorkbookVerifyResult {
-  /** True when there are no new formula errors and no cached-vs-computed mismatches. */
+  /** True when there are no new formula errors, no cached-vs-computed mismatches, and no verification failures. */
   ok: boolean
-  /** Diagnostics from recalculating the after workbook. */
-  diagnostics: Diagnostic[]
+  /** Diagnostics from recalculating the after workbook, plus any verification-level failures. */
+  diagnostics: (Diagnostic | WorkbookVerifyDiagnostic)[]
   /** SHA-256 hex digest of `beforeData`. */
   beforeBase: string
   /** SHA-256 hex digest of `afterData`. */
@@ -449,6 +477,8 @@ export interface WorkbookVerifyResult {
 export interface WorkbookAgentSaveOptions {
   /** Encrypt the output workbook with this password. */
   password?: string
+  /** Explicitly allow saving an encrypted workbook without a password (plaintext output). Defaults to `false`. */
+  allowDecryptSave?: boolean
   /** Store updated cached formula values even when nothing else changed (default `true`). */
   writeValues?: boolean
   /** Fall back to full `writeXlsx` rewrite when `writeKept` throws `KeptRefusal` (default `false`). */
@@ -484,13 +514,15 @@ export interface WorkbookAgentSession {
   /** Searches cells in the current workbook state. */
   search(query: SearchWorkbookQuery): WorkbookSearchResult
   /** Applies a sequence of operations atomically; throws and rolls back on failure. */
-  applyChanges(ops: WorkbookAgentOp[]): WorkbookAgentApplyResult
+  applyChanges(ops: WorkbookAgentOp[], options?: EditOptions): WorkbookAgentApplyResult
   /** Undoes the most recent `applyChanges` call; returns `true` if undone. */
   undo(): boolean
   /** Redoes the most recently undone `applyChanges` call; returns `true` if redone. */
   redo(): boolean
   /** Saves the current workbook state over the original bytes (preserving unsupported parts). */
   save(options?: WorkbookAgentSaveOptions): Promise<WorkbookEditResult>
+  /** Closes the session and releases its in-memory state and undo history. */
+  close(): void
 }
 
 const OPERATIONS: readonly WorkbookOperationInfo[] = [
@@ -619,6 +651,10 @@ const OP_SCHEMAS: Record<WorkbookAgentOpName, Record<string, unknown>> = {
             set: { type: 'object' },
           },
           required: ['sheet', 'set'],
+          oneOf: [
+            { required: ['cell'] },
+            { required: ['range'] },
+          ],
           additionalProperties: false,
         },
       },
@@ -638,7 +674,6 @@ const OP_SCHEMAS: Record<WorkbookAgentOpName, Record<string, unknown>> = {
             name: { type: 'string' },
             ref: { type: 'string' },
             scope: { type: 'string' },
-            comment: { type: 'string' },
             hidden: { type: 'boolean' },
           },
           required: ['name', 'ref'],
@@ -854,6 +889,92 @@ const OP_SCHEMAS: Record<WorkbookAgentOpName, Record<string, unknown>> = {
   },
 }
 
+const OPEN_OPTION_KEYS = ['password', 'skipIntegrityCheck', 'cryptoLimits', 'limits', 'calcLimits', 'clock', 'locale'] as const
+const CREATE_OPTION_KEYS = ['sheets', 'names', 'styles', 'locale', 'dateSystem', 'activeSheet', 'font', 'clock', 'calcLimits', 'password', 'encryptOptions'] as const
+const EDIT_OPTION_KEYS = [...OPEN_OPTION_KEYS, 'writeValues', 'fallbackRewrite', 'savePassword', 'allowDecryptSave', 'encryptOptions'] as const
+const VERIFY_OPTION_KEYS = ['password', 'beforePassword', 'afterPassword', 'skipIntegrityCheck', 'cryptoLimits', 'limits', 'calcLimits', 'clock', 'locale'] as const
+const SAVE_OPTION_KEYS = ['password', 'allowDecryptSave', 'writeValues', 'fallbackRewrite', 'encryptOptions'] as const
+const ENCRYPT_OPTION_KEYS = ['scheme', 'keyBits', 'hashAlgorithm', 'spinCount'] as const
+const CRYPTO_LIMIT_KEYS = ['maxPackageBytes', 'maxSpinCount'] as const
+const TARGET_KEYS = ['sheet', 'range', 'maxCells', 'cursor', 'count', 'fields', 'rows'] as const
+const QUERY_KEYS = ['query', 'sheet', 'range', 'ranges', 'in', 'caseSensitive', 'wildcards', 'wholeCell', 'byColumns', 'skipHidden', 'maxCells', 'cursor', 'count', 'fields', 'rows'] as const
+
+const CARRIER_PREFIX_LOWER = CARRIER_PREFIX.toLowerCase()
+
+function checkCryptoLimits(v: unknown, path: string): DecryptLimits {
+  const o = object(v, path, 'limits such as { maxPackageBytes: 67108864 }')
+  onlyKeys(o, path, CRYPTO_LIMIT_KEYS)
+  if (o.maxPackageBytes !== undefined) checkNumber(o.maxPackageBytes, `${path}.maxPackageBytes`, 1, Number.MAX_SAFE_INTEGER, true)
+  if (o.maxSpinCount !== undefined) checkNumber(o.maxSpinCount, `${path}.maxSpinCount`, 0, Number.MAX_SAFE_INTEGER, true)
+  return o as DecryptLimits
+}
+
+function checkEncryptOptions(v: unknown, path: string): Omit<EncryptOptions, 'password'> {
+  const o = object(v, path, 'encryption options such as { spinCount: 100000 }')
+  onlyKeys(o, path, ENCRYPT_OPTION_KEYS)
+  return o as Omit<EncryptOptions, 'password'>
+}
+
+function checkOpenOptionFields(o: Record<string, unknown>, path: string): void {
+  if (o.password !== undefined) checkString(o.password, `${path}.password`)
+  if (o.skipIntegrityCheck !== undefined) checkBoolean(o.skipIntegrityCheck, `${path}.skipIntegrityCheck`)
+  if (o.cryptoLimits !== undefined) checkCryptoLimits(o.cryptoLimits, `${path}.cryptoLimits`)
+}
+
+function checkOpenOptions(options: unknown, path = 'options'): WorkbookAgentOpenOptions {
+  if (options === undefined) return {}
+  const o = object(options, path, 'options such as { password: "secret" }')
+  onlyOptions(o, path, OPEN_OPTION_KEYS)
+  checkOpenOptionFields(o, path)
+  return o as WorkbookAgentOpenOptions
+}
+
+function checkCreateOptions(options: unknown): CreateWorkbookOptions {
+  if (options === undefined) return {}
+  const o = object(options, 'options', 'workbook creation options')
+  onlyOptions(o, 'options', CREATE_OPTION_KEYS)
+  if (o.password !== undefined) checkString(o.password, 'options.password')
+  if (o.encryptOptions !== undefined) checkEncryptOptions(o.encryptOptions, 'options.encryptOptions')
+  return o as CreateWorkbookOptions
+}
+
+function checkEditOptions(options: unknown): EditWorkbookOptions {
+  if (options === undefined) return {}
+  const o = object(options, 'options', 'workbook edit options')
+  onlyOptions(o, 'options', EDIT_OPTION_KEYS)
+  checkOpenOptionFields(o, 'options')
+  if (o.writeValues !== undefined) checkBoolean(o.writeValues, 'options.writeValues')
+  if (o.fallbackRewrite !== undefined) checkBoolean(o.fallbackRewrite, 'options.fallbackRewrite')
+  if (o.savePassword !== undefined) checkString(o.savePassword, 'options.savePassword')
+  if (o.allowDecryptSave !== undefined) checkBoolean(o.allowDecryptSave, 'options.allowDecryptSave')
+  if (o.encryptOptions !== undefined) checkEncryptOptions(o.encryptOptions, 'options.encryptOptions')
+  return o as EditWorkbookOptions
+}
+
+function checkVerifyOptions(options: unknown): VerifyWorkbookOptions {
+  if (options === undefined) return {}
+  const o = object(options, 'options', 'workbook verification options')
+  onlyOptions(o, 'options', VERIFY_OPTION_KEYS)
+  if (o.password !== undefined) checkString(o.password, 'options.password')
+  if (o.beforePassword !== undefined) checkString(o.beforePassword, 'options.beforePassword')
+  if (o.afterPassword !== undefined) checkString(o.afterPassword, 'options.afterPassword')
+  if (o.skipIntegrityCheck !== undefined) checkBoolean(o.skipIntegrityCheck, 'options.skipIntegrityCheck')
+  if (o.cryptoLimits !== undefined) checkCryptoLimits(o.cryptoLimits, 'options.cryptoLimits')
+  return o as VerifyWorkbookOptions
+}
+
+function checkSaveOptions(options: unknown): WorkbookAgentSaveOptions {
+  if (options === undefined) return {}
+  const o = object(options, 'options', 'workbook save options')
+  onlyOptions(o, 'options', SAVE_OPTION_KEYS)
+  if (o.password !== undefined) checkString(o.password, 'options.password')
+  if (o.allowDecryptSave !== undefined) checkBoolean(o.allowDecryptSave, 'options.allowDecryptSave')
+  if (o.writeValues !== undefined) checkBoolean(o.writeValues, 'options.writeValues')
+  if (o.fallbackRewrite !== undefined) checkBoolean(o.fallbackRewrite, 'options.fallbackRewrite')
+  if (o.encryptOptions !== undefined) checkEncryptOptions(o.encryptOptions, 'options.encryptOptions')
+  return o as WorkbookAgentSaveOptions
+}
+
 /** Computes a lowercase hex SHA-256 digest of `bytes` using WebCrypto. */
 async function sha256Hex(bytes: Uint8Array): Promise<string> {
   const copy = new Uint8Array(bytes.byteLength)
@@ -865,14 +986,23 @@ async function sha256Hex(bytes: Uint8Array): Promise<string> {
   return hex
 }
 
-function isCarrierName(n: NameInput): boolean {
-  return n.hidden === true && n.name.startsWith(CARRIER_PREFIX)
+function isSystemCarrierName(n: NameInput): boolean {
+  return n.hidden === true && n.scope === undefined && n.name.startsWith(CARRIER_PREFIX)
 }
 
-function mergeNamesPreservingCarriers(session: Session, incoming: readonly NameInput[]): NameInput[] {
-  const existingCarriers = (session.getBook().names ?? []).filter(isCarrierName)
-  const incomingUser = incoming.filter((n) => !isCarrierName(n))
-  return [...incomingUser, ...existingCarriers]
+function isReservedCarrierName(n: NameInput): boolean {
+  return n.scope === undefined && n.name.toLowerCase().startsWith(CARRIER_PREFIX_LOWER)
+}
+
+function mergeNamesPreservingCarriers(session: Session, incoming: unknown, path: string): NameInput[] {
+  const checked = checkNames(incoming, path)
+  for (let i = 0; i < checked.length; i++) {
+    if (isReservedCarrierName(checked[i])) {
+      throw new InputError(`${path}[${i}].name`, `global names starting with ${JSON.stringify(CARRIER_PREFIX)} are reserved for workbook preservation`)
+    }
+  }
+  const existingCarriers = (session.getBook().names ?? []).filter(isSystemCarrierName)
+  return [...checked, ...existingCarriers]
 }
 
 function usedRangeString(session: Session, sheetName: string): string | null {
@@ -881,23 +1011,68 @@ function usedRangeString(session: Session, sheetName: string): string | null {
   return `A1:${colLetters(extent.columns)}${extent.rows}`
 }
 
-function summarizeSheets(book: Book, result: ComputeResult, session: Session): WorkbookSheetSummary[] {
+function usedRangeFromSheet(sheet: SheetInput, resCells: Record<string, CellResult>): string | null {
+  let maxRow = 0
+  let maxCol = 0
+  const reach = (row: number, col: number) => {
+    if (row > maxRow) maxRow = row
+    if (col > maxCol) maxCol = col
+  }
+  for (const [addr, info] of Object.entries(resCells)) {
+    const pos = parseCell(addr)
+    if (pos) reach(pos.row, pos.col)
+    if (info.spill !== undefined) {
+      const r = parseRange(info.spill)
+      if (r) reach(r.bottom, r.right)
+    }
+  }
+  for (const addr of Object.keys(sheet.cells)) {
+    const pos = parseCell(addr)
+    if (pos) reach(pos.row, pos.col)
+  }
+  for (const m of sheet.merges ?? []) {
+    const r = parseRange(m)
+    if (r) reach(r.bottom, r.right)
+  }
+  for (const t of sheet.tables ?? []) {
+    const r = parseRange(t.range)
+    if (r) reach(r.bottom, r.right)
+  }
+  const looked = layerOf(sheet)?.bounds()
+  if (looked) reach(looked.r2 + 1, looked.c2 + 1)
+  if (maxRow === 0 || maxCol === 0) return null
+  return `A1:${colLetters(maxCol)}${maxRow}`
+}
+
+function summarizeSheets(book: Book, result: ComputeResult, session?: Session): WorkbookSheetSummary[] {
+  const cycleBySheet = new Map<string, Set<string>>()
+  for (const d of result.diagnostics) {
+    if (d.kind === 'cell' && d.error === 'CYCLE') {
+      let set = cycleBySheet.get(d.sheet)
+      if (!set) cycleBySheet.set(d.sheet, (set = new Set()))
+      set.add(d.cell)
+    }
+  }
   return book.sheets.map((sheet, idx) => {
     const resCells = result.sheets[idx]?.cells ?? {}
     let cellCount = 0
     let formulaCount = 0
-    let errorCount = 0
-    for (const c of Object.values(resCells)) {
+    const errorCells = new Set<string>()
+    for (const [addr, c] of Object.entries(resCells)) {
       if (c.value !== null || c.formula !== undefined) cellCount++
       if (c.formula !== undefined) formulaCount++
-      if (typeof c.value === 'object' && c.value !== null && 'error' in c.value) errorCount++
+      if (typeof c.value === 'object' && c.value !== null && 'error' in c.value) errorCells.add(addr)
+    }
+    const cycleCells = cycleBySheet.get(sheet.name)
+    if (cycleCells) {
+      for (const addr of cycleCells) errorCells.add(addr)
     }
     return {
       name: sheet.name,
-      usedRange: usedRangeString(session, sheet.name),
+      usedRange: session ? usedRangeString(session, sheet.name) : usedRangeFromSheet(sheet, resCells),
       cellCount,
       formulaCount,
-      errorCount,
+      errorCount: errorCells.size,
       merges: [...(sheet.merges ?? [])],
       tables: (sheet.tables ?? []).map((t) => ({ name: t.name, range: t.range })),
     }
@@ -913,7 +1088,7 @@ function buildInspection(
 ): WorkbookInspection {
   const book = session.getBook()
   const result = session.getResult()
-  const names = (book.names ?? []).filter((n) => !isCarrierName(n))
+  const names = (book.names ?? []).filter((n) => !isSystemCarrierName(n))
   return {
     base,
     encrypted,
@@ -926,17 +1101,16 @@ function buildInspection(
 }
 
 function validatePatch(patch: WorkbookAgentPatch): void {
-  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
-    throw new InputError('patch', 'expected a patch object { base, changes }')
-  }
-  if (typeof patch.base !== 'string' || !patch.base.length) {
+  const p = object(patch, 'patch', 'a patch object { base, changes }')
+  onlyKeys(p, 'patch', ['base', 'changes'])
+  if (typeof p.base !== 'string' || !p.base.length) {
     throw new InputError('patch.base', 'expected a non-empty SHA-256 hex string')
   }
-  if (!Array.isArray(patch.changes)) {
+  if (!Array.isArray(p.changes)) {
     throw new InputError('patch.changes', 'expected an array of operations')
   }
-  for (let i = 0; i < patch.changes.length; i++) {
-    const item = patch.changes[i]
+  for (let i = 0; i < p.changes.length; i++) {
+    const item = p.changes[i]
     if (!item || typeof item !== 'object' || Array.isArray(item)) {
       throw new InputError(`patch.changes[${i}]`, 'expected an operation object')
     }
@@ -951,12 +1125,10 @@ function executeOps(
   session: Session,
   ops: readonly WorkbookAgentOp[],
 ): {
-  steps: number
   changes: CellChange[]
   layout: string[]
   moved: AddressMove[]
 } {
-  let steps = 0
   const changeMap = new Map<string, CellChange>()
   const layoutSet = new Set<string>()
   const moved: AddressMove[] = []
@@ -967,52 +1139,56 @@ function executeOps(
     if (res.moved) moved.push(...res.moved)
   }
 
-  const undoBefore = session.history.undo
-  try {
-    let pending: SessionOperation[] = []
-    const flushPending = () => {
-      if (pending.length === 0) return
-      const res = session.applyChanges(pending)
-      pending = []
-      if (session.history.undo > undoBefore + steps) steps = session.history.undo - undoBefore
-      record(res)
-    }
+  let pending: SessionOperation[] = []
+  const flushPending = () => {
+    if (pending.length === 0) return
+    const res = session.applyChanges(pending)
+    pending = []
+    record(res)
+  }
 
-    for (let i = 0; i < ops.length; i++) {
-      const op = ops[i]
-      if (!op || typeof op !== 'object' || Array.isArray(op)) {
-        throw new InputError(`changes[${i}]`, 'expected an operation object')
-      }
-      if (!OPERATION_NAMES.has(op.op)) {
-        throw new InputError(`changes[${i}].op`, `unknown operation ${JSON.stringify(op.op)}`)
-      }
-      if (SESSION_OP_NAMES.has(op.op)) {
-        if (op.op === 'setNames') {
-          pending.push({ op: 'setNames', names: mergeNamesPreservingCarriers(session, op.names) })
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i]
+    if (!op || typeof op !== 'object' || Array.isArray(op)) {
+      throw new InputError(`changes[${i}]`, 'expected an operation object')
+    }
+    if (!OPERATION_NAMES.has(op.op)) {
+      throw new InputError(`changes[${i}].op`, `unknown operation ${JSON.stringify(op.op)}`)
+    }
+    if (SESSION_OP_NAMES.has(op.op)) {
+      if (op.op === 'setNames') {
+        onlyKeys(op as unknown as Record<string, unknown>, `changes[${i}]`, ['op', 'names'])
+        pending.push({ op: 'setNames', names: mergeNamesPreservingCarriers(session, (op as { names?: unknown }).names, `changes[${i}].names`) })
+      } else if (op.op === 'setLayout') {
+        onlyKeys(op as unknown as Record<string, unknown>, `changes[${i}]`, ['op', 'edits'])
+        const edits = array((op as { edits?: unknown }).edits, `changes[${i}].edits`, 'an array of layout edits')
+        if (edits.some((e) => isObject(e) && 'fit' in e)) {
+          for (const edit of edits) {
+            if (isObject(edit) && 'fit' in edit) {
+              flushPending()
+              record(session.setLayout([edit as unknown as LayoutEdit]))
+            } else {
+              pending.push({ op: 'setLayout', edits: [edit as unknown as LayoutEdit] })
+            }
+          }
         } else {
           pending.push(op as SessionOperation)
         }
-        continue
+      } else {
+        pending.push(op as SessionOperation)
       }
-      flushPending()
-      const res = session.editStructure(op as StructureOp)
-      if (!res.ok) {
-        throw new InputError(`changes[${i}]`, `${op.op} refused (${res.code}): ${res.message}`)
-      }
-      if (session.history.undo > undoBefore + steps) steps = session.history.undo - undoBefore
-      record(res)
+      continue
     }
     flushPending()
-  } catch (err) {
-    while (steps > 0) {
-      session.undo()
-      steps--
+    const res = session.editStructure(op as StructureOp)
+    if (!res.ok) {
+      throw new InputError(`changes[${i}]`, `${op.op} refused (${res.code}): ${res.message}`)
     }
-    throw err
+    record(res)
   }
+  flushPending()
 
   return {
-    steps,
     changes: [...changeMap.values()],
     layout: [...layoutSet],
     moved,
@@ -1034,12 +1210,12 @@ async function openWorkbookInternal(
   options?: WorkbookAgentOpenOptions,
   allowLocked = false,
 ): Promise<OpenedWorkbook | { base: string; encrypted: true; encryption: EncryptionSummary }> {
-  const inputBytes = fileBytes(data)
+  const inputBytes = fileBytes(data).slice()
   const base = await sha256Hex(inputBytes)
   const encrypted = isEncryptedWorkbook(inputBytes)
   const encryption = encrypted ? inspectWorkbookEncryption(inputBytes, options?.cryptoLimits) : null
 
-  let plainBytes = inputBytes
+  let plainBytes: Uint8Array = inputBytes
   if (encrypted) {
     if (options?.password === undefined) {
       if (allowLocked) return { base, encrypted: true, encryption: encryption! }
@@ -1059,6 +1235,7 @@ async function openWorkbookInternal(
   const read = await openKept(plainBytes, Object.keys(readOpts).length ? readOpts : undefined)
   const session = createSession(read.book, {
     cached: read.cached,
+    undo: { depth: 0 },
     ...(options?.clock !== undefined ? { clock: options.clock } : {}),
     ...(options?.calcLimits !== undefined ? { limits: options.calcLimits } : {}),
   })
@@ -1069,24 +1246,26 @@ function readRangeFromSession(
   base: string,
   session: Session,
   target: ReadWorkbookRangeTarget,
+  revision?: number,
 ): WorkbookRangeResult {
-  if (!target || typeof target !== 'object' || typeof target.sheet !== 'string') {
-    throw new InputError('target', 'expected { sheet, range?, ... }')
-  }
-  const range = target.range ?? usedRangeString(session, target.sheet) ?? 'A1:A1'
+  const t = object(target, 'target', '{ sheet, range?, ... }')
+  onlyOptions(t, 'target', TARGET_KEYS)
+  const sheet = checkString(t.sheet, 'target.sheet')
+  if (t.range !== undefined) checkString(t.range, 'target.range')
+  const range = (t.range as string | undefined) ?? usedRangeString(session, sheet) ?? 'A1:A1'
   const opts = {
-    ...(target.maxCells !== undefined ? { maxCells: target.maxCells } : {}),
-    ...(target.cursor !== undefined ? { cursor: target.cursor } : {}),
-    ...(target.count !== undefined ? { count: target.count } : {}),
-    ...(target.fields !== undefined ? { fields: target.fields } : {}),
-    ...(target.rows !== undefined ? { rows: target.rows } : {}),
+    ...(t.maxCells !== undefined ? { maxCells: t.maxCells as number } : {}),
+    ...(t.cursor !== undefined ? { cursor: t.cursor as string } : {}),
+    ...(t.count !== undefined ? { count: t.count as boolean } : {}),
+    ...(t.fields !== undefined ? { fields: t.fields as CellReadField[] } : {}),
+    ...(t.rows !== undefined ? { rows: t.rows as number[] } : {}),
   }
-  const res = session.readCells([{ sheet: target.sheet, range }], Object.keys(opts).length ? opts : undefined)
+  const res = session.readCells([{ sheet, range }], Object.keys(opts).length ? opts : undefined)
   return {
     base,
-    sheet: target.sheet,
+    sheet,
     range,
-    revision: res.revision,
+    revision: revision ?? res.revision,
     clock: res.clock,
     truncated: res.truncated,
     ...(res.cursor !== undefined ? { cursor: res.cursor } : {}),
@@ -1099,34 +1278,37 @@ function searchInSession(
   base: string,
   session: Session,
   query: SearchWorkbookQuery,
+  revision?: number,
 ): WorkbookSearchResult {
-  if (!query || typeof query !== 'object' || typeof query.query !== 'string') {
-    throw new InputError('query', 'expected { query, ... }')
-  }
-  const ranges: RangeRef[] = query.ranges
-    ? query.ranges
-    : query.sheet !== undefined
-      ? [{ sheet: query.sheet, range: query.range ?? usedRangeString(session, query.sheet) ?? 'A1:A1' }]
+  const q = object(query, 'query', '{ query, ... }')
+  onlyOptions(q, 'query', QUERY_KEYS)
+  const text = checkString(q.query, 'query.query')
+  if (q.sheet !== undefined) checkString(q.sheet, 'query.sheet')
+  if (q.range !== undefined) checkString(q.range, 'query.range')
+  const ranges: RangeRef[] = q.ranges
+    ? (q.ranges as RangeRef[])
+    : q.sheet !== undefined
+      ? [{ sheet: q.sheet as string, range: (q.range as string | undefined) ?? usedRangeString(session, q.sheet as string) ?? 'A1:A1' }]
       : session.getBook().sheets.map((s) => ({ sheet: s.name, range: usedRangeString(session, s.name) ?? 'A1:A1' }))
 
   const opts = {
-    ...(query.in !== undefined ? { in: query.in } : {}),
-    ...(query.caseSensitive !== undefined ? { caseSensitive: query.caseSensitive } : {}),
-    ...(query.wildcards !== undefined ? { wildcards: query.wildcards } : {}),
-    ...(query.wholeCell !== undefined ? { wholeCell: query.wholeCell } : {}),
-    ...(query.byColumns !== undefined ? { byColumns: query.byColumns } : {}),
-    ...(query.skipHidden !== undefined ? { skipHidden: query.skipHidden } : {}),
-    ...(query.maxCells !== undefined ? { maxCells: query.maxCells } : {}),
-    ...(query.cursor !== undefined ? { cursor: query.cursor } : {}),
-    ...(query.count !== undefined ? { count: query.count } : {}),
-    ...(query.fields !== undefined ? { fields: query.fields } : {}),
-    ...(query.rows !== undefined ? { rows: query.rows } : {}),
+    ...(q.in !== undefined ? { in: q.in as SearchWorkbookQuery['in'] } : {}),
+    ...(q.caseSensitive !== undefined ? { caseSensitive: q.caseSensitive as boolean } : {}),
+    ...(q.wildcards !== undefined ? { wildcards: q.wildcards as boolean } : {}),
+    ...(q.wholeCell !== undefined ? { wholeCell: q.wholeCell as boolean } : {}),
+    ...(q.byColumns !== undefined ? { byColumns: q.byColumns as boolean } : {}),
+    ...(q.skipHidden !== undefined ? { skipHidden: q.skipHidden as boolean } : {}),
+    ...(q.maxCells !== undefined ? { maxCells: q.maxCells as number } : {}),
+    ...(q.cursor !== undefined ? { cursor: q.cursor as string } : {}),
+    ...(q.count !== undefined ? { count: q.count as boolean } : {}),
+    ...(q.fields !== undefined ? { fields: q.fields as CellReadField[] } : {}),
+    ...(q.rows !== undefined ? { rows: q.rows as number[] } : {}),
   }
-  const res = session.findCells(ranges, query.query, Object.keys(opts).length ? opts : undefined)
+  const res = session.findCells(ranges, text, Object.keys(opts).length ? opts : undefined)
   return {
     base,
     ranges,
-    revision: res.revision,
+    revision: revision ?? res.revision,
     clock: res.clock,
     truncated: res.truncated,
     ...(res.cursor !== undefined ? { cursor: res.cursor } : {}),
@@ -1137,16 +1319,25 @@ function searchInSession(
 
 async function saveSessionBytes(
   plainBytes: Uint8Array,
+  inputBase: string,
+  sourceEncrypted: boolean,
+  readIssues: readonly XlsxIssue[],
   session: Session,
+  passwordPath: string,
   options?: {
     writeValues?: boolean
     fallbackRewrite?: boolean
     savePassword?: string
+    allowDecryptSave?: boolean
     encryptOptions?: Omit<EncryptOptions, 'password'>
     limits?: XlsxLimits
     locale?: string | Locale
   },
 ): Promise<WorkbookEditResult> {
+  if (sourceEncrypted && options?.savePassword === undefined && options?.allowDecryptSave !== true) {
+    throw new InputError(passwordPath, 'workbook is encrypted; provide a save password or set allowDecryptSave: true to save unencrypted')
+  }
+
   const book = session.getBook()
   const result = session.getResult()
   const snapshot = { book, result }
@@ -1177,8 +1368,8 @@ async function saveSessionBytes(
   let outBytes = written.data
   if (options?.savePassword !== undefined) {
     outBytes = await encryptWorkbook(outBytes, {
-      password: options.savePassword,
       ...(options.encryptOptions ?? {}),
+      password: options.savePassword,
     })
   }
 
@@ -1186,9 +1377,9 @@ async function saveSessionBytes(
   return {
     bytes: outBytes,
     base: outBase,
-    changed: strategy === 'rewrite' || written.data !== plainBytes || options?.savePassword !== undefined,
+    changed: outBase !== inputBase,
     strategy,
-    issues: written.issues,
+    issues: [...readIssues, ...written.issues],
     diagnostics: result.diagnostics,
     summary: summarizeSheets(book, result, session),
   }
@@ -1251,7 +1442,7 @@ export const getWorkbookPatchSchema = /* @__PURE__ */ strict(function getWorkboo
 
 /** Creates a new `.xlsx` workbook (optionally encrypted) with computed cached formula values. */
 export const createWorkbook = /* @__PURE__ */ strict(async function createWorkbook(options?: CreateWorkbookOptions): Promise<Uint8Array> {
-  const o = options ?? {}
+  const o = checkCreateOptions(options)
   const book: BookInput = {
     sheets: o.sheets && o.sheets.length > 0 ? o.sheets : [{ name: 'Sheet1', cells: {} }],
     ...(o.names !== undefined ? { names: o.names } : {}),
@@ -1261,7 +1452,11 @@ export const createWorkbook = /* @__PURE__ */ strict(async function createWorkbo
     ...(o.activeSheet !== undefined ? { activeSheet: o.activeSheet } : {}),
     ...(o.font !== undefined ? { font: o.font } : {}),
   }
-  const result = compute(book, o.clock !== undefined ? { clock: o.clock } : undefined)
+  const computeOpts = {
+    ...(o.clock !== undefined ? { clock: o.clock } : {}),
+    ...(o.calcLimits !== undefined ? { limits: o.calcLimits } : {}),
+  }
+  const result = compute(book, Object.keys(computeOpts).length ? computeOpts : undefined)
   const written = await writeXlsx(
     { book, result },
     {
@@ -1271,8 +1466,8 @@ export const createWorkbook = /* @__PURE__ */ strict(async function createWorkbo
   )
   if (o.password !== undefined) {
     return encryptWorkbook(written.data, {
-      password: o.password,
       ...(o.encryptOptions ?? {}),
+      password: o.password,
     })
   }
   return written.data
@@ -1283,7 +1478,8 @@ export const inspectWorkbook = /* @__PURE__ */ strict(async function inspectWork
   data: Uint8Array | ArrayBuffer,
   options?: InspectWorkbookOptions,
 ): Promise<WorkbookInspection> {
-  const opened = await openWorkbookInternal(data, options, true)
+  const checked = checkOpenOptions(options)
+  const opened = await openWorkbookInternal(data, checked, true)
   if (!('session' in opened)) {
     return {
       base: opened.base,
@@ -1308,7 +1504,8 @@ export const readWorkbookRange = /* @__PURE__ */ strict(async function readWorkb
   target: ReadWorkbookRangeTarget,
   options?: WorkbookAgentOpenOptions,
 ): Promise<WorkbookRangeResult> {
-  const opened = (await openWorkbookInternal(data, options, false)) as OpenedWorkbook
+  const checked = checkOpenOptions(options)
+  const opened = (await openWorkbookInternal(data, checked, false)) as OpenedWorkbook
   try {
     return readRangeFromSession(opened.base, opened.session, target)
   } finally {
@@ -1322,7 +1519,8 @@ export const searchWorkbook = /* @__PURE__ */ strict(async function searchWorkbo
   query: SearchWorkbookQuery,
   options?: WorkbookAgentOpenOptions,
 ): Promise<WorkbookSearchResult> {
-  const opened = (await openWorkbookInternal(data, options, false)) as OpenedWorkbook
+  const checked = checkOpenOptions(options)
+  const opened = (await openWorkbookInternal(data, checked, false)) as OpenedWorkbook
   try {
     return searchInSession(opened.base, opened.session, query)
   } finally {
@@ -1337,7 +1535,8 @@ export const previewWorkbookEdit = /* @__PURE__ */ strict(async function preview
   options?: WorkbookAgentOpenOptions,
 ): Promise<WorkbookEditPreview> {
   validatePatch(patch)
-  const opened = (await openWorkbookInternal(data, options, false)) as OpenedWorkbook
+  const checked = checkOpenOptions(options)
+  const opened = (await openWorkbookInternal(data, checked, false)) as OpenedWorkbook
   try {
     if (patch.base !== opened.base) {
       throw new InputError('patch.base', `stale base: expected ${opened.base}, got ${patch.base}`)
@@ -1373,21 +1572,62 @@ export const editWorkbook = /* @__PURE__ */ strict(async function editWorkbook(
   options?: EditWorkbookOptions,
 ): Promise<WorkbookEditResult> {
   validatePatch(patch)
-  const opened = (await openWorkbookInternal(data, options, false)) as OpenedWorkbook
+  const checked = checkEditOptions(options)
+  const opened = (await openWorkbookInternal(data, checked, false)) as OpenedWorkbook
   try {
     if (patch.base !== opened.base) {
       throw new InputError('patch.base', `stale base: expected ${opened.base}, got ${patch.base}`)
     }
-    executeOps(opened.session, patch.changes)
-    const saved = await saveSessionBytes(opened.plainBytes, opened.session, options)
-    return {
-      ...saved,
-      changed: saved.base !== opened.base,
+    if (opened.encrypted && checked.savePassword === undefined && checked.allowDecryptSave !== true) {
+      throw new InputError('options.savePassword', 'workbook is encrypted; provide a save password or set allowDecryptSave: true to save unencrypted')
     }
+    executeOps(opened.session, patch.changes)
+    return await saveSessionBytes(opened.plainBytes, opened.base, opened.encrypted, opened.read.issues, opened.session, 'options.savePassword', checked)
   } finally {
     opened.session.close()
   }
 }, 'editWorkbook', 3)
+
+interface VerifiedSide {
+  read: XlsxRead
+  result: ComputeResult
+  sheets: WorkbookSheetSummary[]
+}
+
+async function openForVerify(
+  bytes: Uint8Array,
+  encrypted: boolean,
+  password: string | undefined,
+  options: VerifyWorkbookOptions,
+  clock: Clock,
+): Promise<VerifiedSide> {
+  let plainBytes: Uint8Array = bytes
+  if (encrypted) {
+    if (password === undefined) {
+      throw new InputError('options.password', 'password is required to open an encrypted workbook')
+    }
+    plainBytes = await decryptWorkbook(bytes, {
+      password,
+      ...(options.cryptoLimits !== undefined ? { limits: options.cryptoLimits } : {}),
+      ...(options.skipIntegrityCheck !== undefined ? { skipIntegrityCheck: options.skipIntegrityCheck } : {}),
+    })
+  }
+  const readOpts = {
+    ...(options.limits !== undefined ? { limits: options.limits } : {}),
+    ...(options.locale !== undefined ? { locale: options.locale } : {}),
+  }
+  const read = await readXlsx(plainBytes, Object.keys(readOpts).length ? readOpts : undefined)
+  const result = compute(read.book, {
+    clock,
+    cached: read.cached,
+    ...(options.calcLimits !== undefined ? { limits: options.calcLimits } : {}),
+  })
+  return {
+    read,
+    result,
+    sheets: summarizeSheets(read.book, result),
+  }
+}
 
 /** Reopens both before and after workbooks, recomputes them, and reports new formula errors, cached mismatches, and issues. */
 export const verifyWorkbookEdit = /* @__PURE__ */ strict(async function verifyWorkbookEdit(
@@ -1395,102 +1635,191 @@ export const verifyWorkbookEdit = /* @__PURE__ */ strict(async function verifyWo
   afterData: Uint8Array | ArrayBuffer,
   options?: VerifyWorkbookOptions,
 ): Promise<WorkbookVerifyResult> {
-  const clock = options?.clock ?? { now: '2026-01-01T00:00:00Z', seed: 1 }
-  const beforeOpts: WorkbookAgentOpenOptions = {
-    ...(options?.beforePassword !== undefined ? { password: options.beforePassword } : options?.password !== undefined ? { password: options.password } : {}),
-    ...(options?.skipIntegrityCheck !== undefined ? { skipIntegrityCheck: options.skipIntegrityCheck } : {}),
-    ...(options?.cryptoLimits !== undefined ? { cryptoLimits: options.cryptoLimits } : {}),
-    ...(options?.limits !== undefined ? { limits: options.limits } : {}),
-    ...(options?.calcLimits !== undefined ? { calcLimits: options.calcLimits } : {}),
-    ...(options?.locale !== undefined ? { locale: options.locale } : {}),
-    clock,
-  }
-  const afterOpts: WorkbookAgentOpenOptions = {
-    ...(options?.afterPassword !== undefined ? { password: options.afterPassword } : options?.password !== undefined ? { password: options.password } : {}),
-    ...(options?.skipIntegrityCheck !== undefined ? { skipIntegrityCheck: options.skipIntegrityCheck } : {}),
-    ...(options?.cryptoLimits !== undefined ? { cryptoLimits: options.cryptoLimits } : {}),
-    ...(options?.limits !== undefined ? { limits: options.limits } : {}),
-    ...(options?.calcLimits !== undefined ? { calcLimits: options.calcLimits } : {}),
-    ...(options?.locale !== undefined ? { locale: options.locale } : {}),
-    clock,
+  const checked = checkVerifyOptions(options)
+  const beforeBytes = fileBytes(beforeData).slice()
+  const afterBytes = fileBytes(afterData).slice()
+  const clock = checked.clock ?? { now: '2026-01-01T00:00:00Z', seed: 1 }
+
+  const beforeBase = await sha256Hex(beforeBytes)
+  const afterBase = await sha256Hex(afterBytes)
+  const beforeEncrypted = isEncryptedWorkbook(beforeBytes)
+  const afterEncrypted = isEncryptedWorkbook(afterBytes)
+
+  const verifyDiagnostics: WorkbookVerifyDiagnostic[] = []
+  if (checked.afterPassword !== undefined && !afterEncrypted) {
+    verifyDiagnostics.push({
+      kind: 'verify',
+      side: 'after',
+      code: 'unencrypted_after',
+      message: 'afterPassword was provided, but afterData is not encrypted',
+    })
   }
 
-  const beforeOpened = (await openWorkbookInternal(beforeData, beforeOpts, false)) as OpenedWorkbook
-  let afterOpened: OpenedWorkbook | undefined
+  let beforeSide: VerifiedSide | undefined
   try {
-    afterOpened = (await openWorkbookInternal(afterData, afterOpts, false)) as OpenedWorkbook
-    const beforeBook = beforeOpened.session.getBook()
-    const afterBook = afterOpened.session.getBook()
-    const computeOpts = {
-      clock,
-      ...(options?.calcLimits !== undefined ? { limits: options.calcLimits } : {}),
-    }
-    const beforeResult = compute(beforeBook, { ...computeOpts, cached: beforeOpened.read.cached })
-    const afterResult = compute(afterBook, { ...computeOpts, cached: afterOpened.read.cached })
+    beforeSide = await openForVerify(beforeBytes, beforeEncrypted, checked.beforePassword ?? checked.password, checked, clock)
+  } catch (err) {
+    verifyDiagnostics.push({
+      kind: 'verify',
+      side: 'before',
+      code: 'open_failed',
+      message: err instanceof Error ? err.message : String(err),
+    })
+  }
 
-    const beforeErrors = new Map<string, ErrorCode>()
-    for (const sheet of beforeResult.sheets) {
-      for (const [cell, info] of Object.entries(sheet.cells)) {
-        if (typeof info.value === 'object' && info.value !== null && 'error' in info.value) {
-          beforeErrors.set(`${sheet.name}!${cell}`, info.value.error)
-        }
+  let afterSide: VerifiedSide | undefined
+  try {
+    afterSide = await openForVerify(afterBytes, afterEncrypted, checked.afterPassword ?? checked.password, checked, clock)
+  } catch (err) {
+    verifyDiagnostics.push({
+      kind: 'verify',
+      side: 'after',
+      code: 'open_failed',
+      message: err instanceof Error ? err.message : String(err),
+    })
+  }
+
+  if (!beforeSide || !afterSide) {
+    return {
+      ok: false,
+      diagnostics: [...verifyDiagnostics, ...(afterSide?.result.diagnostics ?? [])],
+      beforeBase,
+      afterBase,
+      beforeSheets: beforeSide?.sheets ?? [],
+      afterSheets: afterSide?.sheets ?? [],
+      newErrors: [],
+      cachedMismatches: [],
+      issues: afterSide?.read.issues ?? [],
+      encrypted: {
+        before: beforeEncrypted,
+        after: afterEncrypted,
+      },
+    }
+  }
+
+  const beforeResult = beforeSide.result
+  const afterResult = afterSide.result
+  const afterBook = afterSide.read.book
+
+  const beforeErrors = new Map<string, Set<ErrorCode>>()
+  const addBeforeError = (key: string, code: ErrorCode) => {
+    let set = beforeErrors.get(key)
+    if (!set) beforeErrors.set(key, (set = new Set()))
+    set.add(code)
+  }
+  for (const sheet of beforeResult.sheets) {
+    for (const [cell, info] of Object.entries(sheet.cells)) {
+      if (typeof info.value === 'object' && info.value !== null && 'error' in info.value) {
+        addBeforeError(`${sheet.name}!${cell}`, info.value.error)
       }
     }
-
-    const newErrors: WorkbookFormulaError[] = []
-    for (const sheet of afterResult.sheets) {
-      for (const [cell, info] of Object.entries(sheet.cells)) {
-        if (typeof info.value === 'object' && info.value !== null && 'error' in info.value) {
-          const code = info.value.error
-          if (beforeErrors.get(`${sheet.name}!${cell}`) !== code) {
-            newErrors.push({
-              sheet: sheet.name,
-              cell,
-              code,
-              error: errorText(code, options?.locale),
-              ...(info.formula !== undefined ? { formula: info.formula } : {}),
-            })
-          }
-        }
-      }
+  }
+  for (const d of beforeResult.diagnostics) {
+    if (d.kind === 'cell' && d.error === 'CYCLE') {
+      addBeforeError(`${d.sheet}!${d.cell}`, 'CYCLE')
     }
+  }
 
-    const cachedMismatches: WorkbookCachedMismatch[] = []
-    for (let i = 0; i < afterOpened.read.cached.sheets.length; i++) {
-      const cachedSheet = afterOpened.read.cached.sheets[i]
-      const computedSheet = afterResult.sheets.find((s) => s.name === cachedSheet.name)
-      if (!computedSheet) continue
-      for (const [cell, cachedInfo] of Object.entries(cachedSheet.cells)) {
-        const computedVal = computedSheet.cells[cell]?.value ?? null
-        if (!sameValue(cachedInfo.value, computedVal)) {
-          cachedMismatches.push({
-            sheet: cachedSheet.name,
+  const newErrors: WorkbookFormulaError[] = []
+  const reportedErrors = new Set<string>()
+  const afterSheetMap = new Map(afterResult.sheets.map((s) => [s.name, s]))
+
+  for (const sheet of afterResult.sheets) {
+    for (const [cell, info] of Object.entries(sheet.cells)) {
+      if (typeof info.value === 'object' && info.value !== null && 'error' in info.value) {
+        const code = info.value.error
+        const key = `${sheet.name}!${cell}`
+        if (!beforeErrors.get(key)?.has(code)) {
+          reportedErrors.add(`${key}:${code}`)
+          newErrors.push({
+            sheet: sheet.name,
             cell,
-            cached: cachedInfo.value,
-            computed: computedVal,
+            code,
+            error: errorText(code, checked.locale),
+            ...(info.formula !== undefined ? { formula: info.formula } : {}),
           })
         }
       }
     }
-
-    return {
-      ok: newErrors.length === 0 && cachedMismatches.length === 0,
-      diagnostics: afterResult.diagnostics,
-      beforeBase: beforeOpened.base,
-      afterBase: afterOpened.base,
-      beforeSheets: summarizeSheets(beforeBook, beforeResult, beforeOpened.session),
-      afterSheets: summarizeSheets(afterBook, afterResult, afterOpened.session),
-      newErrors,
-      cachedMismatches,
-      issues: afterOpened.read.issues,
-      encrypted: {
-        before: beforeOpened.encrypted,
-        after: afterOpened.encrypted,
-      },
+  }
+  for (const d of afterResult.diagnostics) {
+    if (d.kind === 'cell' && d.error === 'CYCLE') {
+      const key = `${d.sheet}!${d.cell}`
+      if (!beforeErrors.get(key)?.has('CYCLE') && !reportedErrors.has(`${key}:CYCLE`)) {
+        reportedErrors.add(`${key}:CYCLE`)
+        const formula = afterSheetMap.get(d.sheet)?.cells[d.cell]?.formula
+        newErrors.push({
+          sheet: d.sheet,
+          cell: d.cell,
+          code: 'CYCLE',
+          error: errorText('CYCLE', checked.locale),
+          ...(formula !== undefined ? { formula } : {}),
+        })
+      }
     }
-  } finally {
-    beforeOpened.session.close()
-    afterOpened?.session.close()
+  }
+
+  const cachedMismatches: WorkbookCachedMismatch[] = []
+  const cachedBySheet = new Map(afterSide.read.cached.sheets.map((s) => [s.name, s.cells]))
+  const checkedCached = new Set<string>()
+
+  for (let i = 0; i < afterResult.sheets.length; i++) {
+    const computedSheet = afterResult.sheets[i]
+    const bookSheet = afterBook.sheets[i]
+    const cachedCells = cachedBySheet.get(computedSheet.name)
+    for (const [cell, computedInfo] of Object.entries(computedSheet.cells)) {
+      const isFormulaOrSpill =
+        computedInfo.formula !== undefined ||
+        computedInfo.spillOf !== undefined ||
+        bookSheet?.cells[cell]?.formula !== undefined
+      if (!isFormulaOrSpill) continue
+      const key = `${computedSheet.name}!${cell}`
+      checkedCached.add(key)
+      const cachedEntry = cachedCells?.[cell]
+      const cachedVal: CellValue = cachedEntry !== undefined ? cachedEntry.value : null
+      if (!sameValue(cachedVal, computedInfo.value)) {
+        cachedMismatches.push({
+          sheet: computedSheet.name,
+          cell,
+          cached: cachedVal,
+          computed: computedInfo.value,
+        })
+      }
+    }
+  }
+
+  for (const cachedSheet of afterSide.read.cached.sheets) {
+    const computedSheet = afterSheetMap.get(cachedSheet.name)
+    if (!computedSheet) continue
+    for (const [cell, cachedInfo] of Object.entries(cachedSheet.cells)) {
+      const key = `${cachedSheet.name}!${cell}`
+      if (checkedCached.has(key)) continue
+      const computedVal = computedSheet.cells[cell]?.value ?? null
+      if (!sameValue(cachedInfo.value, computedVal)) {
+        cachedMismatches.push({
+          sheet: cachedSheet.name,
+          cell,
+          cached: cachedInfo.value,
+          computed: computedVal,
+        })
+      }
+    }
+  }
+
+  return {
+    ok: verifyDiagnostics.length === 0 && newErrors.length === 0 && cachedMismatches.length === 0,
+    diagnostics: [...verifyDiagnostics, ...afterResult.diagnostics],
+    beforeBase,
+    afterBase,
+    beforeSheets: beforeSide.sheets,
+    afterSheets: afterSide.sheets,
+    newErrors,
+    cachedMismatches,
+    issues: afterSide.read.issues,
+    encrypted: {
+      before: beforeEncrypted,
+      after: afterEncrypted,
+    },
   }
 }, 'verifyWorkbookEdit', 3)
 
@@ -1499,38 +1828,77 @@ export const openWorkbookAgentSession = /* @__PURE__ */ strict(async function op
   data: Uint8Array | ArrayBuffer,
   options?: WorkbookAgentOpenOptions,
 ): Promise<WorkbookAgentSession> {
-  const opened = (await openWorkbookInternal(data, options, false)) as OpenedWorkbook
-  const { session, plainBytes, base, encrypted, encryption, read } = opened
-  const undoGroups: number[] = []
-  const redoGroups: number[] = []
+  const checked = checkOpenOptions(options)
+  const opened = (await openWorkbookInternal(data, checked, false)) as OpenedWorkbook
+  const { plainBytes, base, encrypted, encryption, read } = opened
+  let session = opened.session
+  let closed = false
+  let revision = 0
+  const undoStack: { book: BookInput; clock: Clock }[] = []
+  const redoStack: { book: BookInput; clock: Clock }[] = []
+
+  const assertOpen = () => {
+    if (closed) throw new CalcError('closed', 'the session is closed')
+  }
+
+  const reopenSession = (book: BookInput, clock: Clock) => {
+    const next = createSession(book, {
+      clock,
+      undo: { depth: 0 },
+      ...(checked.calcLimits !== undefined ? { limits: checked.calcLimits } : {}),
+    })
+    session.close()
+    session = next
+  }
 
   const agentSession: WorkbookAgentSession = {
     get revision(): number {
-      return session.revision
+      return revision
     },
     get base(): string {
       return base
     },
     inspect(): WorkbookInspection {
+      assertOpen()
       return buildInspection(base, encrypted, encryption, session, read.issues)
     },
     readRange(target: ReadWorkbookRangeTarget): WorkbookRangeResult {
-      return readRangeFromSession(base, session, target)
+      assertOpen()
+      return readRangeFromSession(base, session, target, revision)
     },
     search(query: SearchWorkbookQuery): WorkbookSearchResult {
-      return searchInSession(base, session, query)
+      assertOpen()
+      return searchInSession(base, session, query, revision)
     },
-    applyChanges(ops: WorkbookAgentOp[]): WorkbookAgentApplyResult {
+    applyChanges(ops: WorkbookAgentOp[], applyOpts?: EditOptions): WorkbookAgentApplyResult {
+      assertOpen()
+      checkBase(applyOpts, revision, [], 'options')
       if (!Array.isArray(ops)) {
         throw new InputError('ops', 'expected an array of operations')
       }
-      const res = executeOps(session, ops)
-      if (res.steps > 0) {
-        undoGroups.push(res.steps)
-        redoGroups.length = 0
+      if (ops.length === 0) {
+        return {
+          revision,
+          changes: [],
+          layout: [],
+          moved: [],
+          diagnostics: session.getResult().diagnostics,
+        }
       }
+      const beforeBook = run(snapshotBook(session.getBook()))
+      const beforeClock = session.clock
+      let res: ReturnType<typeof executeOps>
+      try {
+        res = executeOps(session, ops)
+      } catch (err) {
+        reopenSession(beforeBook, beforeClock)
+        throw err
+      }
+      undoStack.push({ book: beforeBook, clock: beforeClock })
+      redoStack.length = 0
+      revision++
       return {
-        revision: session.revision,
+        revision,
         changes: res.changes,
         layout: res.layout,
         moved: res.moved,
@@ -1538,34 +1906,46 @@ export const openWorkbookAgentSession = /* @__PURE__ */ strict(async function op
       }
     },
     undo(): boolean {
-      const count = undoGroups.pop()
-      if (count === undefined) return false
-      for (let i = 0; i < count; i++) session.undo()
-      redoGroups.push(count)
+      assertOpen()
+      const prev = undoStack.pop()
+      if (!prev) return false
+      const current = { book: run(snapshotBook(session.getBook())), clock: session.clock }
+      reopenSession(prev.book, prev.clock)
+      redoStack.push(current)
+      revision++
       return true
     },
     redo(): boolean {
-      const count = redoGroups.pop()
-      if (count === undefined) return false
-      for (let i = 0; i < count; i++) session.redo()
-      undoGroups.push(count)
+      assertOpen()
+      const next = redoStack.pop()
+      if (!next) return false
+      const current = { book: run(snapshotBook(session.getBook())), clock: session.clock }
+      reopenSession(next.book, next.clock)
+      undoStack.push(current)
+      revision++
       return true
     },
     async save(saveOpts?: WorkbookAgentSaveOptions): Promise<WorkbookEditResult> {
-      const saved = await saveSessionBytes(plainBytes, session, {
-        ...(saveOpts?.writeValues !== undefined ? { writeValues: saveOpts.writeValues } : {}),
-        ...(saveOpts?.fallbackRewrite !== undefined ? { fallbackRewrite: saveOpts.fallbackRewrite } : {}),
-        ...(saveOpts?.password !== undefined ? { savePassword: saveOpts.password } : {}),
-        ...(saveOpts?.encryptOptions !== undefined ? { encryptOptions: saveOpts.encryptOptions } : {}),
-        ...(options?.limits !== undefined ? { limits: options.limits } : {}),
-        ...(options?.locale !== undefined ? { locale: options.locale } : {}),
+      assertOpen()
+      const checkedSave = checkSaveOptions(saveOpts)
+      return saveSessionBytes(plainBytes, base, encrypted, read.issues, session, 'options.password', {
+        ...(checkedSave.writeValues !== undefined ? { writeValues: checkedSave.writeValues } : {}),
+        ...(checkedSave.fallbackRewrite !== undefined ? { fallbackRewrite: checkedSave.fallbackRewrite } : {}),
+        ...(checkedSave.password !== undefined ? { savePassword: checkedSave.password } : {}),
+        ...(checkedSave.allowDecryptSave !== undefined ? { allowDecryptSave: checkedSave.allowDecryptSave } : {}),
+        ...(checkedSave.encryptOptions !== undefined ? { encryptOptions: checkedSave.encryptOptions } : {}),
+        ...(checked.limits !== undefined ? { limits: checked.limits } : {}),
+        ...(checked.locale !== undefined ? { locale: checked.locale } : {}),
       })
-      return {
-        ...saved,
-        changed: saved.base !== base,
-      }
+    },
+    close(): void {
+      if (closed) return
+      closed = true
+      undoStack.length = 0
+      redoStack.length = 0
+      session.close()
     },
   }
 
-  return agentSession
+  return strictMethods(agentSession)
 }, 'openWorkbookAgentSession', 2)
