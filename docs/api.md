@@ -28,6 +28,7 @@ examples are the [README](../README.md) and the other files of `docs/`. This fil
 - [`xlcalc/regex`](#xlcalcregex)
 - [`xlcalc/pivot`](#xlcalcpivot)
 - [`xlcalc/table-styles`](#xlcalctable-styles)
+- [`xlcalc/agent`](#xlcalcagent)
 - [`xlcalc/contract`](#xlcalccontract)
 - [Types](#types)
 
@@ -1480,6 +1481,92 @@ function registerTableStyles(): void
 ```
 
 Enables styles of tables and PivotTables in viewports and workbook style definitions in XLSX.
+
+## xlcalc/agent
+
+Described under an entry above: [`CryptoError`](#xlcalcxlsxcrypto-cryptoerror), [`InputError`](#xlcalc-inputerror), [`inspectWorkbookEncryption`](#xlcalcxlsxcrypto-inspectworkbookencryption), [`isEncryptedWorkbook`](#xlcalcxlsxcrypto-isencryptedworkbook), [`KeptRefusal`](#xlcalcxlsxkeep-keptrefusal).
+
+Types: see [Types](#types).
+
+### <a id="xlcalcagent-createworkbook"></a>`createWorkbook`
+
+```ts
+function createWorkbook(options?: CreateWorkbookOptions): Promise<Uint8Array<ArrayBufferLike>>
+```
+
+Creates a new `.xlsx` workbook (optionally encrypted) with computed cached formula values.
+
+### <a id="xlcalcagent-editworkbook"></a>`editWorkbook`
+
+```ts
+function editWorkbook(data: ArrayBuffer | Uint8Array<ArrayBufferLike>, patch: WorkbookAgentPatch, options?: EditWorkbookOptions): Promise<WorkbookEditResult>
+```
+
+Applies a patch atomically over the workbook bytes using [`writeKept`](#xlcalcxlsxkeep-writekept) (or optional [`writeXlsx`](#xlcalcxlsx-writexlsx) fallback).
+
+### <a id="xlcalcagent-getworkbookoperations"></a>`getWorkbookOperations`
+
+```ts
+function getWorkbookOperations(): readonly WorkbookOperationInfo[]
+```
+
+Returns the catalog of supported workbook agent operations and their summaries.
+
+### <a id="xlcalcagent-getworkbookpatchschema"></a>`getWorkbookPatchSchema`
+
+```ts
+function getWorkbookPatchSchema(names?: readonly string[]): Record<string, unknown>
+```
+
+Returns a JSON Schema 2020-12 document for `{ base, changes }`, optionally filtered to a subset of operation names.
+
+### <a id="xlcalcagent-inspectworkbook"></a>`inspectWorkbook`
+
+```ts
+function inspectWorkbook(data: ArrayBuffer | Uint8Array<ArrayBufferLike>, options?: WorkbookAgentOpenOptions): Promise<WorkbookInspection>
+```
+
+Inspects a workbook's SHA-256 base, encryption status, sheets, user names, issues, and diagnostics.
+
+### <a id="xlcalcagent-openworkbookagentsession"></a>`openWorkbookAgentSession`
+
+```ts
+function openWorkbookAgentSession(data: ArrayBuffer | Uint8Array<ArrayBufferLike>, options?: WorkbookAgentOpenOptions): Promise<WorkbookAgentSession>
+```
+
+Opens a stateful workbook agent session with undo/redo, inspection, search, range reads, and saving.
+
+### <a id="xlcalcagent-previewworkbookedit"></a>`previewWorkbookEdit`
+
+```ts
+function previewWorkbookEdit(data: ArrayBuffer | Uint8Array<ArrayBufferLike>, patch: WorkbookAgentPatch, options?: WorkbookAgentOpenOptions): Promise<WorkbookEditPreview>
+```
+
+Previews the effects of a patch in memory without writing a ZIP file.
+
+### <a id="xlcalcagent-readworkbookrange"></a>`readWorkbookRange`
+
+```ts
+function readWorkbookRange(data: ArrayBuffer | Uint8Array<ArrayBufferLike>, target: ReadWorkbookRangeTarget, options?: WorkbookAgentOpenOptions): Promise<WorkbookRangeResult>
+```
+
+Reads a paginated range of cells from a workbook.
+
+### <a id="xlcalcagent-searchworkbook"></a>`searchWorkbook`
+
+```ts
+function searchWorkbook(data: ArrayBuffer | Uint8Array<ArrayBufferLike>, query: SearchWorkbookQuery, options?: WorkbookAgentOpenOptions): Promise<WorkbookSearchResult>
+```
+
+Searches cells in a workbook with optional wildcard, case, and range filters.
+
+### <a id="xlcalcagent-verifyworkbookedit"></a>`verifyWorkbookEdit`
+
+```ts
+function verifyWorkbookEdit(beforeData: ArrayBuffer | Uint8Array<ArrayBufferLike>, afterData: ArrayBuffer | Uint8Array<ArrayBufferLike>, options?: VerifyWorkbookOptions): Promise<WorkbookVerifyResult>
+```
+
+Reopens both before and after workbooks, recomputes them, and reports new formula errors, cached mismatches, and issues.
 
 ## xlcalc/contract
 
@@ -3151,6 +3238,35 @@ interface CopyTextOptions {
 }
 ```
 
+### `CreateWorkbookOptions`
+
+Options for creating a new workbook.
+
+```ts
+interface CreateWorkbookOptions {
+  /** Sheets to include; defaults to a single empty `Sheet1`. */
+  sheets?: SheetInput[]
+  /** Defined names to include. */
+  names?: NameInput[]
+  /** Cell styles table referenced by index. */
+  styles?: CellStyle[]
+  /** Locale tag for workbook calculation and writer messages. */
+  locale?: string
+  /** Date system (`1900` or `1904`). */
+  dateSystem?: 1900 | 1904
+  /** Active visible sheet name. */
+  activeSheet?: string
+  /** Default workbook font. */
+  font?: BookInput['font']
+  /** Fixed clock for deterministic initial calculation. */
+  clock?: Clock
+  /** When set, encrypt the output workbook with this password. */
+  password?: string
+  /** Additional Agile encryption options used when `password` is set. */
+  encryptOptions?: Omit<EncryptOptions, 'password'>
+}
+```
+
 ### `CryptoErrorCode`
 
 Why a protected file was refused: `WRONG_PASSWORD`, `INTEGRITY_FAILED` (its bytes were changed), `UNSUPPORTED_ENCRYPTION`, `INVALID_CONTAINER` or `LIMIT_EXCEEDED`.
@@ -3592,6 +3708,23 @@ interface EditResult {
    * in `layout`.
    */
   fitted?: FittedRows[]
+}
+```
+
+### `EditWorkbookOptions`
+
+Options for [`editWorkbook`](#xlcalcagent-editworkbook).
+
+```ts
+interface EditWorkbookOptions extends WorkbookAgentOpenOptions {
+  /** Store updated cached formula values even when nothing else changed (default `true`). */
+  writeValues?: boolean
+  /** Fall back to full `writeXlsx` rewrite when `writeKept` throws `KeptRefusal` (default `false`). */
+  fallbackRewrite?: boolean
+  /** Encrypt the output workbook with this password. */
+  savePassword?: string
+  /** Additional Agile encryption options used when `savePassword` is set. */
+  encryptOptions?: Omit<EncryptOptions, 'password'>
 }
 ```
 
@@ -4489,6 +4622,14 @@ interface InspectKeptOptions {
   /** How large the file's parts may be once inflated (`ReadXlsxOptions.limits`). */
   limits?: XlsxLimits
 }
+```
+
+### `InspectWorkbookOptions`
+
+Options for inspecting a workbook.
+
+```ts
+type InspectWorkbookOptions = WorkbookAgentOpenOptions
 ```
 
 ### `JsonValue`
@@ -6515,6 +6656,29 @@ interface ReadCsvOptions {
 }
 ```
 
+### `ReadWorkbookRangeTarget`
+
+Target range and pagination options for [`readWorkbookRange`](#xlcalcagent-readworkbookrange).
+
+```ts
+interface ReadWorkbookRangeTarget {
+  /** Sheet name to read from. */
+  sheet: string
+  /** A1 range to read; defaults to the sheet's used range (or `A1:A1` if empty). */
+  range?: string
+  /** Maximum number of cells to return (default 1000, max 10000). */
+  maxCells?: number
+  /** Continuation cursor from a previous page. */
+  cursor?: string
+  /** When true, count all cells matching the query even past `maxCells`. */
+  count?: boolean
+  /** Fields to include for each cell. */
+  fields?: CellReadField[]
+  /** Specific 1-based row numbers to include, ascending. */
+  rows?: number[]
+}
+```
+
 ### `ReadXlsxOptions`
 
 Options of [`readXlsx`](#xlcalcxlsx-readxlsx).
@@ -6709,6 +6873,45 @@ Options of [`scanReferences`](#xlcalc-scanreferences).
 interface ScanOptions {
   /** The locale the text is typed in, a loaded locale's tag (`LOCALES`) or a locale object; without it, the text is treated as a stored formula. */
   locale?: string | Locale
+}
+```
+
+### `SearchWorkbookQuery`
+
+Query and pagination options for [`searchWorkbook`](#xlcalcagent-searchworkbook).
+
+```ts
+interface SearchWorkbookQuery {
+  /** Text or wildcard pattern to search for. */
+  query: string
+  /** Sheet to restrict the search to. Ignored when `ranges` is given. */
+  sheet?: string
+  /** Range within `sheet` to search. Defaults to the sheet's used range. */
+  range?: string
+  /** Explicit ranges to search across one or more sheets. */
+  ranges?: RangeRef[]
+  /** What cell representation to search (`text`, `edit`, `formula`, or `value`). */
+  in?: 'text' | 'edit' | 'formula' | 'value'
+  /** Case-sensitive matching. */
+  caseSensitive?: boolean
+  /** Interpret Excel `*`, `?`, `~` wildcards. */
+  wildcards?: boolean
+  /** Match entire cell contents only. */
+  wholeCell?: boolean
+  /** Traverse cells column by column instead of row by row. */
+  byColumns?: boolean
+  /** Skip cells in hidden rows and columns. */
+  skipHidden?: boolean
+  /** Maximum number of matches to return (default 1000, max 10000). */
+  maxCells?: number
+  /** Continuation cursor from a previous page. */
+  cursor?: string
+  /** When true, count all matching cells even past `maxCells`. */
+  count?: boolean
+  /** Fields to include for each matching cell. */
+  fields?: CellReadField[]
+  /** Specific 1-based row numbers to include, ascending. */
+  rows?: number[]
 }
 ```
 
@@ -8384,6 +8587,33 @@ interface ValuesOptions {
 }
 ```
 
+### `VerifyWorkbookOptions`
+
+Options for [`verifyWorkbookEdit`](#xlcalcagent-verifyworkbookedit).
+
+```ts
+interface VerifyWorkbookOptions {
+  /** Shared password used for both workbooks when per-side passwords are omitted. */
+  password?: string
+  /** Password for the `beforeData` workbook. */
+  beforePassword?: string
+  /** Password for the `afterData` workbook. */
+  afterPassword?: string
+  /** Skip Agile integrity verification during decryption. */
+  skipIntegrityCheck?: boolean
+  /** Decryption limits. */
+  cryptoLimits?: DecryptLimits
+  /** ZIP inflation limits. */
+  limits?: XlsxLimits
+  /** Formula calculation limits. */
+  calcLimits?: CalcLimits
+  /** Fixed clock for deterministic recalculation of both workbooks. */
+  clock?: Clock
+  /** Locale tag or object for issue messages. */
+  locale?: string | Locale
+}
+```
+
 ### `Viewport`
 
 What a grid needs to draw a viewport of a sheet ([`Session.getViewport`](#session)).
@@ -8540,6 +8770,368 @@ interface ViewportTable {
 }
 ```
 
+### `WorkbookAgentApplyResult`
+
+Result of applying operations on a [`WorkbookAgentSession`](#workbookagentsession).
+
+```ts
+interface WorkbookAgentApplyResult {
+  /** Current session revision after applying operations. */
+  revision: number
+  /** Cell changes produced by the operations. */
+  changes: CellChange[]
+  /** Sheets whose layout changed. */
+  layout: string[]
+  /** Address moves from structure operations. */
+  moved: AddressMove[]
+  /** Calculation diagnostics after applying operations. */
+  diagnostics: Diagnostic[]
+}
+```
+
+### `WorkbookAgentOp`
+
+One structured workbook operation over a session.
+
+```ts
+type WorkbookAgentOp =
+  | SessionOperation
+  | Extract<
+      StructureOp,
+      {
+        op:
+          | 'insertRows'
+          | 'deleteRows'
+          | 'insertColumns'
+          | 'deleteColumns'
+          | 'moveRange'
+          | 'copyRange'
+          | 'fillRange'
+          | 'mergeCells'
+          | 'unmergeCells'
+          | 'sortRange'
+          | 'insertSheet'
+          | 'deleteSheet'
+          | 'renameSheet'
+          | 'moveSheet'
+          | 'addTable'
+          | 'deleteTable'
+      }
+    >
+```
+
+### `WorkbookAgentOpenOptions`
+
+Common options for opening an existing workbook via the agent API.
+
+```ts
+interface WorkbookAgentOpenOptions {
+  /** Password for decrypting an encrypted workbook. */
+  password?: string
+  /** Skip Agile integrity verification during decryption. */
+  skipIntegrityCheck?: boolean
+  /** Decryption size and spin-count limits. */
+  cryptoLimits?: DecryptLimits
+  /** ZIP inflation limits when reading the workbook package. */
+  limits?: XlsxLimits
+  /** Limits applied to formula calculation and session edits. */
+  calcLimits?: CalcLimits
+  /** Fixed clock for deterministic volatile formulas. */
+  clock?: Clock
+  /** Locale tag or object for reader/writer messages and refusals. */
+  locale?: string | Locale
+}
+```
+
+### `WorkbookAgentOpName`
+
+The names of the operations supported by the workbook agent API.
+
+```ts
+type WorkbookAgentOpName =
+  | 'setCells'
+  | 'replaceCells'
+  | 'clearCells'
+  | 'patchCells'
+  | 'setNames'
+  | 'setStyles'
+  | 'setLayout'
+  | 'insertRows'
+  | 'deleteRows'
+  | 'insertColumns'
+  | 'deleteColumns'
+  | 'moveRange'
+  | 'copyRange'
+  | 'fillRange'
+  | 'mergeCells'
+  | 'unmergeCells'
+  | 'sortRange'
+  | 'insertSheet'
+  | 'deleteSheet'
+  | 'renameSheet'
+  | 'moveSheet'
+  | 'addTable'
+  | 'deleteTable'
+```
+
+### `WorkbookAgentPatch`
+
+Optimistic-concurrency patch targeting a specific workbook version (`base`).
+
+```ts
+interface WorkbookAgentPatch {
+  /** Expected SHA-256 hex digest of the input bytes. */
+  base: string
+  /** Operations to apply sequentially and atomically. */
+  changes: WorkbookAgentOp[]
+}
+```
+
+### `WorkbookAgentSaveOptions`
+
+Options for saving a stateful [`WorkbookAgentSession`](#workbookagentsession).
+
+```ts
+interface WorkbookAgentSaveOptions {
+  /** Encrypt the output workbook with this password. */
+  password?: string
+  /** Store updated cached formula values even when nothing else changed (default `true`). */
+  writeValues?: boolean
+  /** Fall back to full `writeXlsx` rewrite when `writeKept` throws `KeptRefusal` (default `false`). */
+  fallbackRewrite?: boolean
+  /** Additional Agile encryption options used when `password` is set. */
+  encryptOptions?: Omit<EncryptOptions, 'password'>
+}
+```
+
+### `WorkbookAgentSession`
+
+Stateful workbook editing session facade for MCP servers and multi-step agents.
+
+```ts
+interface WorkbookAgentSession {
+  /** Current revision number (0 when opened, incremented by edits, undo, and redo). */
+  readonly revision: number
+  /** SHA-256 hex digest of the input bytes that opened the session. */
+  readonly base: string
+  /** Returns a JSON-serializable inspection summary of the current workbook state. */
+  inspect(): WorkbookInspection
+  /** Reads a cell range from the current workbook state. */
+  readRange(target: ReadWorkbookRangeTarget): WorkbookRangeResult
+  /** Searches cells in the current workbook state. */
+  search(query: SearchWorkbookQuery): WorkbookSearchResult
+  /** Applies a sequence of operations atomically; throws and rolls back on failure. */
+  applyChanges(ops: WorkbookAgentOp[]): WorkbookAgentApplyResult
+  /** Undoes the most recent `applyChanges` call; returns `true` if undone. */
+  undo(): boolean
+  /** Redoes the most recently undone `applyChanges` call; returns `true` if redone. */
+  redo(): boolean
+  /** Saves the current workbook state over the original bytes (preserving unsupported parts). */
+  save(options?: WorkbookAgentSaveOptions): Promise<WorkbookEditResult>
+}
+```
+
+### `WorkbookCachedMismatch`
+
+One cached-vs-computed value mismatch in the edited workbook.
+
+```ts
+interface WorkbookCachedMismatch {
+  /** Sheet name. */
+  sheet: string
+  /** Cell address. */
+  cell: string
+  /** Value stored in the file. */
+  cached: CellValue
+  /** Value computed by the engine. */
+  computed: CellValue
+}
+```
+
+### `WorkbookEditPreview`
+
+Preview of applying a patch without writing a ZIP file.
+
+```ts
+interface WorkbookEditPreview {
+  /** SHA-256 hex digest of the input bytes. */
+  base: string
+  /** Cell changes produced by the patch (capped by `maxChanges` if large). */
+  changes: CellChange[]
+  /** Total number of unique cells changed. */
+  totalChanges: number
+  /** Whether `changes` was truncated. */
+  truncated: boolean
+  /** Sheet names before applying the patch. */
+  beforeSheets: string[]
+  /** Sheet names after applying the patch. */
+  afterSheets: string[]
+  /** Names of sheets whose layout changed. */
+  layout: string[]
+  /** Address moves caused by structure operations. */
+  moved: AddressMove[]
+  /** Calculation diagnostics after applying the patch. */
+  diagnostics: Diagnostic[]
+  /** Reader issues from opening the workbook. */
+  issues: XlsxIssue[]
+  /** Sheet summaries after applying the patch. */
+  summary: WorkbookSheetSummary[]
+}
+```
+
+### `WorkbookEditResult`
+
+Result of editing a workbook and serializing it to bytes.
+
+```ts
+interface WorkbookEditResult {
+  /** Resulting workbook bytes (encrypted if `savePassword` was set). */
+  bytes: Uint8Array
+  /** SHA-256 hex digest of `bytes`. */
+  base: string
+  /** Whether `bytes` differs from the input bytes. */
+  changed: boolean
+  /** Write strategy used: `keep` (`writeKept`) or `rewrite` (`writeXlsx`). */
+  strategy: 'keep' | 'rewrite'
+  /** Issues reported while reading or writing the workbook. */
+  issues: XlsxIssue[]
+  /** Calculation diagnostics after applying the patch. */
+  diagnostics: Diagnostic[]
+  /** Sheet summaries after applying the patch. */
+  summary: WorkbookSheetSummary[]
+}
+```
+
+### `WorkbookFormulaError`
+
+One formula error introduced between before and after workbooks.
+
+```ts
+interface WorkbookFormulaError {
+  /** Sheet name. */
+  sheet: string
+  /** Cell address. */
+  cell: string
+  /** Error code. */
+  code: ErrorCode
+  /** Formatted Excel error text (for example `#REF!`, `#DIV/0!`). */
+  error: string
+  /** Formula text if present. */
+  formula?: string
+}
+```
+
+### `WorkbookInspection`
+
+Summary of an inspected workbook.
+
+```ts
+interface WorkbookInspection {
+  /** SHA-256 hex digest of the input bytes. */
+  base: string
+  /** Whether the input bytes are an encrypted Office compound container. */
+  encrypted: boolean
+  /** Encryption parameters when `encrypted` is true; `null` otherwise. */
+  encryption: EncryptionSummary | null
+  /** Worksheet summaries in workbook order. Empty when encrypted and no password was given. */
+  sheets: WorkbookSheetSummary[]
+  /** User-defined names (hidden `_xlcalc.keep.*` carrier names are filtered out). */
+  names: NameInput[]
+  /** Issues reported while reading the workbook package. */
+  issues: XlsxIssue[]
+  /** Calculation diagnostics (errors and broken names). */
+  diagnostics: Diagnostic[]
+}
+```
+
+### `WorkbookOperationInfo`
+
+One entry in the catalog of workbook agent operations.
+
+```ts
+interface WorkbookOperationInfo {
+  /** Discriminant name (`op`) used in patch operations. */
+  name: WorkbookAgentOpName
+  /** Short description of what the operation does. */
+  summary: string
+}
+```
+
+### `WorkbookRangeResult`
+
+Result of reading a range from a workbook.
+
+```ts
+interface WorkbookRangeResult {
+  /** SHA-256 hex digest of the input bytes. */
+  base: string
+  /** Sheet name that was read. */
+  sheet: string
+  /** Effective A1 range that was read. */
+  range: string
+  /** Session revision (always `0` for stateless reads). */
+  revision: number
+  /** Clock used for the calculation. */
+  clock: Clock
+  /** Whether more cells remain beyond this page. */
+  truncated: boolean
+  /** Continuation cursor when `truncated` is true. */
+  cursor?: string
+  /** Total matching cells when `count` was requested. */
+  total?: number
+  /** Returned cells in row-major order. */
+  cells: ReadCell[]
+}
+```
+
+### `WorkbookSearchResult`
+
+Result of searching cells in a workbook.
+
+```ts
+interface WorkbookSearchResult {
+  /** SHA-256 hex digest of the input bytes. */
+  base: string
+  /** Ranges searched. */
+  ranges: RangeRef[]
+  /** Session revision (always `0` for stateless searches). */
+  revision: number
+  /** Clock used for the calculation. */
+  clock: Clock
+  /** Whether more matches remain beyond this page. */
+  truncated: boolean
+  /** Continuation cursor when `truncated` is true. */
+  cursor?: string
+  /** Total matching cells when `count` was requested. */
+  total?: number
+  /** Matching cells in Find order. */
+  cells: ReadCell[]
+}
+```
+
+### `WorkbookSheetSummary`
+
+Summary of one worksheet returned by [`inspectWorkbook`](#xlcalcagent-inspectworkbook).
+
+```ts
+interface WorkbookSheetSummary {
+  /** Sheet name. */
+  name: string
+  /** Bounding A1 range covering all used cells, or `null` for an empty sheet. */
+  usedRange: string | null
+  /** Number of non-empty stored or spilled cells. */
+  cellCount: number
+  /** Number of cells containing formulas. */
+  formulaCount: number
+  /** Number of cells whose computed value is an error. */
+  errorCount: number
+  /** Merged cell ranges on the sheet. */
+  merges: string[]
+  /** Names and ranges of Excel tables on the sheet. */
+  tables: { name: string; range: string }[]
+}
+```
+
 ### `WorkbookStatistics`
 
 Excel's Workbook Statistics ([`Session.getWorkbookStatistics`](#session)): the counts of a sheet and of the whole workbook.
@@ -8566,6 +9158,35 @@ interface WorkbookTableStyles {
   /** The 12 theme colours in xlsx theme-index order. */
   theme?: string[]
   custom?: Record<string, TableStyleDefinition>
+}
+```
+
+### `WorkbookVerifyResult`
+
+Verification report comparing a workbook before and after an edit.
+
+```ts
+interface WorkbookVerifyResult {
+  /** True when there are no new formula errors and no cached-vs-computed mismatches. */
+  ok: boolean
+  /** Diagnostics from recalculating the after workbook. */
+  diagnostics: Diagnostic[]
+  /** SHA-256 hex digest of `beforeData`. */
+  beforeBase: string
+  /** SHA-256 hex digest of `afterData`. */
+  afterBase: string
+  /** Sheet summaries before the edit. */
+  beforeSheets: WorkbookSheetSummary[]
+  /** Sheet summaries after the edit. */
+  afterSheets: WorkbookSheetSummary[]
+  /** Formula errors present in `afterData` that were not present with the same code in `beforeData`. */
+  newErrors: WorkbookFormulaError[]
+  /** Cached formula values in `afterData` that disagree with freshly computed values. */
+  cachedMismatches: WorkbookCachedMismatch[]
+  /** Read issues reported for `afterData`. */
+  issues: XlsxIssue[]
+  /** Whether `beforeData` and `afterData` are encrypted. */
+  encrypted: { before: boolean; after: boolean }
 }
 ```
 

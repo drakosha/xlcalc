@@ -36,6 +36,7 @@ export const ENTRIES: readonly [string, string][] = [
   ['xlcalc/regex', 'src/regex/index.ts'],
   ['xlcalc/pivot', 'src/pivot/index.ts'],
   ['xlcalc/table-styles', 'src/table-styles.ts'],
+  ['xlcalc/agent', 'src/agent.ts'],
   ['xlcalc/contract', 'src/contract.ts'],
 ]
 

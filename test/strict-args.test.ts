@@ -27,6 +27,7 @@ import * as typedEntry from '../src/typed-entry.js'
 import * as regex from '../src/regex/index.js'
 import * as tableStyles from '../src/table-styles.js'
 import * as pivot from '../src/pivot/index.js'
+import * as agent from '../src/agent.js'
 import * as core from '../src/core.js'
 import * as groups from '../src/groups/index.js'
 import { ruRU } from '../src/locales/ru-RU.js'
@@ -164,10 +165,29 @@ describe('the functions of the package take no options they do not', () => {
     // its engine is an object, which registerPivot takes
     ['xlcalc/pivot', pivot, {}],
     ['xlcalc/table-styles', tableStyles, { registerTableStyles: 0 }],
+    ['xlcalc/agent', agent, {
+      getWorkbookOperations: 0,
+      getWorkbookPatchSchema: 1,
+      createWorkbook: 1,
+      inspectWorkbook: 2,
+      readWorkbookRange: 3,
+      searchWorkbook: 3,
+      previewWorkbookEdit: 3,
+      editWorkbook: 3,
+      verifyWorkbookEdit: 3,
+      openWorkbookAgentSession: 2,
+      isEncryptedWorkbook: 1,
+      inspectWorkbookEncryption: 2,
+    }],
   ]
 
   /** The functions of the print and chart entries that read or write a file, and refuse by a rejected promise. */
-  const FILE_CALLS = new Set(['readXlsWithConnections', 'readXlsxDrawings', 'readXlsxCharts', 'readXlsxDrawingMarkup', 'decryptWorkbook', 'encryptWorkbook', 'readEncryptedXlsx', 'readEncryptedXlsb'])
+  const FILE_CALLS = new Set([
+    'readXlsWithConnections', 'readXlsxDrawings', 'readXlsxCharts', 'readXlsxDrawingMarkup',
+    'decryptWorkbook', 'encryptWorkbook', 'readEncryptedXlsx', 'readEncryptedXlsb',
+    'createWorkbook', 'inspectWorkbook', 'readWorkbookRange', 'searchWorkbook',
+    'previewWorkbookEdit', 'editWorkbook', 'verifyWorkbookEdit', 'openWorkbookAgentSession',
+  ])
 
   for (const [entry, mod, table] of FUNCTIONS)
     it(`${entry}: each function by its parameters, refusing an options object past them`, async () => {

@@ -142,6 +142,10 @@
       "types": "./dist/table-styles.d.ts",
       "default": "./dist/table-styles.js"
     },
+    "./agent": {
+      "types": "./dist/agent.d.ts",
+      "default": "./dist/agent.js"
+    },
     "./package.json": "./package.json"
   },
   "main": "./dist/index.js",

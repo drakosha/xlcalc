@@ -109,6 +109,7 @@ describe('bundle size', () => {
       const { loaded } = await minified('export * from ' + lib(entry))
       expect(loaded.filter(isCrypto), entry).toEqual([])
       expect(loaded.filter((file) => /\/xlsx-crypto\.(?:ts|js)$/.test(file)), entry).toEqual([])
+      expect(loaded.filter((file) => /\/agent\.(?:ts|js)$/.test(file)), entry).toEqual([])
     }
   }, 60_000)
 
