@@ -205,4 +205,58 @@ describe('the functions of the package take no options they do not', () => {
     expect(() => toLocal('SUM(A1)', ruRU, { limits: {} } as never)).toThrow('(limits is an option of compute, createSession, the calculators and readXlsx)')
     expect((await xlsx.readXlsx(data, { limits: { entryBytes: 1e6, totalBytes: 1e7 } })).book.sheets[0].cells.A2).toEqual({ formula: 'A1*21' })
   })
+
+  it('WorkbookSession methods and xlcalc/agent nested options refuse stray arguments and unknown fields', async () => {
+    const created = await agent.createWorkbook({
+      clock: CLOCK,
+      sheets: [{ name: 'S', cells: { A1: { value: 1 }, A2: { formula: 'A1*2' } } }],
+    })
+    const ws = await agent.openWorkbookSession(created.data, { clock: CLOCK })
+    try {
+      const AGENT_SESSION: Record<string, number> = {
+        inspect: 1,
+        readRange: 1,
+        preview: 2,
+        apply: 2,
+        undo: 0,
+        redo: 0,
+        save: 1,
+        close: 0,
+      }
+      const own = (o: object) => Object.fromEntries(Object.entries(o).filter(([, f]) => typeof f === 'function').map(([k, f]) => [k, (f as () => void).length]))
+      expect(own(ws)).toEqual(AGENT_SESSION)
+
+      for (const [name, max] of Object.entries(AGENT_SESSION)) {
+        const call = (ws as unknown as Record<string, (...a: unknown[]) => unknown>)[name]
+        const refused = `takes ${max} argument${max === 1 ? '' : 's'}, got an object as argument ${max + 1} (table is an option of toLocal and toInvariant)`
+        if (name === 'save') {
+          await expect(call(...Array(max).fill(undefined), { table: 'T' }), name).rejects.toThrow(new InputError(name, refused))
+          await expect(call(...Array(max).fill(undefined), () => 0), name).rejects.toBeInstanceOf(InputError)
+        } else {
+          expect(() => call(...Array(max).fill(undefined), { table: 'T' }), name).toThrow(new InputError(name, refused))
+          expect(() => call(...Array(max).fill(undefined), () => 0), name).toThrow(InputError)
+        }
+      }
+
+      // Unknown option fields on session methods
+      expect(() => ws.inspect({ bogus: true } as never)).toThrow(InputError)
+      expect(() => ws.readRange({ bogus: true } as never)).toThrow(InputError)
+      expect(() => ws.preview([], { bogus: true } as never)).toThrow(InputError)
+      expect(() => ws.apply([], { bogus: true } as never)).toThrow(InputError)
+      await expect(ws.save({ bogus: true } as never)).rejects.toBeInstanceOf(InputError)
+      await expect(ws.save({ encryption: { bogus: true } as never })).rejects.toBeInstanceOf(InputError)
+      await expect(ws.save({ encryption: { keyBits: 512 as never } })).rejects.toBeInstanceOf(InputError)
+    } finally {
+      ws.close()
+    }
+
+    // Nested options checked on top-level xlcalc/agent calls even for unencrypted books and recalculate: false
+    await expect(agent.inspectWorkbook(created.data, { recalculate: false, limits: { bad: 1 } as never })).rejects.toBeInstanceOf(InputError)
+    await expect(agent.inspectWorkbook(created.data, { recalculate: false, cryptoLimits: { bad: 1 } as never })).rejects.toBeInstanceOf(InputError)
+    await expect(agent.inspectWorkbook(created.data, { recalculate: false, clock: { now: 'not-a-date', seed: 1 } })).rejects.toBeInstanceOf(InputError)
+    await expect(agent.readWorkbookRange(created.data, { recalculate: false, cryptoLimits: { maxSpinCount: -1 } })).rejects.toBeInstanceOf(InputError)
+    await expect(agent.createWorkbook({ encryption: { scheme: 'standard' as never } })).rejects.toBeInstanceOf(InputError)
+    await expect(agent.editWorkbook(created.data, [], { encryption: { spinCount: -1 } })).rejects.toBeInstanceOf(InputError)
+    await expect(agent.verifyWorkbookEdit(created.data, created.data, { cryptoLimits: { maxPackageBytes: 0 } })).rejects.toBeInstanceOf(InputError)
+  })
 })

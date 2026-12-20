@@ -29,26 +29,35 @@ import type {
   SheetInput,
   TableInput,
 } from './contract.js'
-import { cellAddress, parseRange, rangeAddress } from './a1.js'
+import { cellAddress, parseCell, parseRange, rangeAddress } from './a1.js'
 import { caseKey } from './collate.js'
 import type { DateSystem } from './dates.js'
+import { currentClock } from './env.js'
 import { compute, createSession, sameValue } from './index.js'
+import { checkClock } from './input.js'
 import { InputError } from './input-error.js'
 import { array, checkBoolean, checkNumber, checkOneOf, checkString, isObject, object, onlyKeys, onlyOptions } from './input/basic.js'
+import { optionalLocale } from './locale/load.js'
+import { formatCodeIn } from './locale/rules.js'
 import type { Locale } from './locale/types.js'
+import { layerOf } from './looks/sheet.js'
+import { enCode } from './numfmt/builtin.js'
 import { strictMethods } from './strict-args.js'
 import { readXlsxCharts } from './xlsx-charts.js'
 import { decryptWorkbook, encryptWorkbook, inspectWorkbookEncryption, isEncryptedWorkbook, type DecryptLimits, type EncryptOptions, type EncryptionSummary } from './xlsx-crypto.js'
 import { inspectKept, openKept, writeKept } from './xlsx-keep.js'
 import { readXlsx, writeXlsx } from './xlsx.js'
 import { fileBytes } from './xlsx/read/book.js'
-import type { XlsxCached, XlsxIssue, XlsxLimits } from './xlsx/types.js'
+import type { XlsxCached, XlsxCachedCell, XlsxIssue, XlsxLimits } from './xlsx/types.js'
+import { CARRIER_PREFIX } from './xlsx/write/book.js'
 import { sha256BytesHex } from './agent-hash.js'
 import {
   AgentError,
   executeWorkbookOperations,
+  hasCarrierPrefix,
   isCarrierName,
   matrixCellToPatch,
+  type SheetVisualEvent,
   type WorkbookMatrixCell,
   type WorkbookPatchOp,
 } from './agent-ops.js'
@@ -449,8 +458,8 @@ export interface WorkbookEditResult {
 export interface VerifyWorkbookEditOptions extends WorkbookReadCommonOptions {
   /** Password for `before` (overrides `password`). */
   beforePassword?: string
-  /** Password for `after` (overrides `password`). */
-  afterPassword?: string
+  /** Password for `after` (overrides `password`; pass `null` when `after` is intentionally unencrypted). */
+  afterPassword?: string | null
   /** Expected SHA-256 hex digest of `before`. */
   expectedBeforeBase?: string
   /** Expected SHA-256 hex digest of `after`. */
@@ -675,15 +684,32 @@ interface KeptVisualMetadata {
   issues: XlsxIssue[]
 }
 
+function checkXlsxLimits(v: unknown, path: string): XlsxLimits | undefined {
+  if (v === undefined) return undefined
+  const o = object(v, path, 'limits such as { entryBytes: 16777216, totalBytes: 67108864 }')
+  onlyKeys(o, path, ['entryBytes', 'totalBytes', 'ratio'])
+  if (o.entryBytes !== undefined) checkNumber(o.entryBytes, `${path}.entryBytes`, 1, Number.MAX_SAFE_INTEGER, true)
+  if (o.totalBytes !== undefined) checkNumber(o.totalBytes, `${path}.totalBytes`, 1, Number.MAX_SAFE_INTEGER, true)
+  if (o.ratio !== undefined) checkNumber(o.ratio, `${path}.ratio`, 1, Number.MAX_SAFE_INTEGER)
+  return o as XlsxLimits
+}
+
+function checkCryptoLimits(v: unknown, path: string): DecryptLimits | undefined {
+  if (v === undefined) return undefined
+  const o = object(v, path, 'limits such as { maxPackageBytes: 67108864 }')
+  onlyKeys(o, path, ['maxPackageBytes', 'maxSpinCount'])
+  if (o.maxPackageBytes !== undefined) checkNumber(o.maxPackageBytes, `${path}.maxPackageBytes`, 1, Number.MAX_SAFE_INTEGER, true)
+  if (o.maxSpinCount !== undefined) checkNumber(o.maxSpinCount, `${path}.maxSpinCount`, 0, Number.MAX_SAFE_INTEGER, true)
+  return o as DecryptLimits
+}
+
 function checkCommonReadFields(o: Record<string, unknown>, path: string): void {
   if (o.password !== undefined) checkString(o.password, `${path}.password`)
+  if (o.locale !== undefined) optionalLocale(o.locale, `${path}.locale`)
+  if (o.limits !== undefined) checkXlsxLimits(o.limits, `${path}.limits`)
+  if (o.cryptoLimits !== undefined) checkCryptoLimits(o.cryptoLimits, `${path}.cryptoLimits`)
   if (o.skipIntegrityCheck !== undefined) checkBoolean(o.skipIntegrityCheck, `${path}.skipIntegrityCheck`)
-  if (o.clock !== undefined) {
-    const c = object(o.clock, `${path}.clock`, 'a { now, seed } clock object')
-    onlyKeys(c, `${path}.clock`, ['now', 'seed'])
-    checkString(c.now, `${path}.clock.now`)
-    checkNumber(c.seed, `${path}.clock.seed`, Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER)
-  }
+  if (o.clock !== undefined) checkClock(o.clock, `${path}.clock`)
 }
 
 function checkSavePasswordField(v: unknown, path: string): string | null | undefined {
@@ -695,6 +721,10 @@ function checkEncryptionOptions(v: unknown, path: string): WorkbookEncryptionOpt
   if (v === undefined) return undefined
   const o = object(v, path, 'encryption options such as { keyBits: 256, spinCount: 100000 }')
   onlyKeys(o, path, ['scheme', 'keyBits', 'hashAlgorithm', 'spinCount'])
+  if (o.scheme !== undefined) checkOneOf(o.scheme, `${path}.scheme`, ['agile'])
+  if (o.keyBits !== undefined) checkOneOf(o.keyBits, `${path}.keyBits`, [128, 256])
+  if (o.hashAlgorithm !== undefined) checkOneOf(o.hashAlgorithm, `${path}.hashAlgorithm`, ['SHA256', 'SHA512'])
+  if (o.spinCount !== undefined) checkNumber(o.spinCount, `${path}.spinCount`, 0, 10_000_000, true)
   return o as WorkbookEncryptionOptions
 }
 
@@ -720,7 +750,8 @@ async function openPackage(
     skipIntegrityCheck?: boolean
   },
 ): Promise<OpenedPackage> {
-  const rawBytes = fileBytes(input)
+  // Always copy input bytes so later caller mutations cannot corrupt session state or hashes.
+  const rawBytes = new Uint8Array(fileBytes(input))
   const base = sha256BytesHex(rawBytes)
   assertBaseMatches(base, opts.base)
   const encrypted = isEncryptedWorkbook(rawBytes)
@@ -754,7 +785,8 @@ async function maybeEncryptOutput(
   password: string | undefined,
   encryption: WorkbookEncryptionOptions | undefined,
 ): Promise<{ data: Uint8Array; encrypted: boolean }> {
-  if (password === undefined) return { data: plainBytes, encrypted: false }
+  // Return an isolated copy when unencrypted so callers never alias input or session buffers.
+  if (password === undefined) return { data: plainBytes.slice(), encrypted: false }
   const data = await encryptWorkbook(plainBytes, { ...(encryption ?? {}), password })
   return { data, encrypted: true }
 }
@@ -771,28 +803,64 @@ function cellValueType(v: CellValue): WorkbookCellValueType {
   return 'error'
 }
 
+function compareA1(a: string, b: string): number {
+  const pa = parseCell(a)
+  const pb = parseCell(b)
+  if (pa && pb) return pa.row !== pb.row ? pa.row - pb.row : pa.col - pb.col
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
 function collectErrorsFromResult(
   result: ComputeResult | XlsxCached,
   book: Book,
-  session?: Session,
 ): WorkbookCellError[] {
   const out: WorkbookCellError[] = []
+  const seen = new Set<string>()
+  const sheetByKey = new Map<string, { resSheet: (ComputeResult | XlsxCached)['sheets'][number]; bookSheet: Book['sheets'][number] | undefined }>()
+  for (let i = 0; i < result.sheets.length; i++) {
+    const resSheet = result.sheets[i]
+    sheetByKey.set(caseKey(resSheet.name), { resSheet, bookSheet: book.sheets[i] })
+  }
+
+  if ('diagnostics' in result) {
+    for (const d of result.diagnostics) {
+      if (d.kind !== 'cell') continue
+      const k = `${caseKey(d.sheet)}\0${d.cell}`
+      if (seen.has(k)) continue
+      seen.add(k)
+      const entry = sheetByKey.get(caseKey(d.sheet))
+      const resCell = entry?.resSheet.cells[d.cell]
+      const formula = resCell && 'formula' in resCell && typeof resCell.formula === 'string'
+        ? resCell.formula
+        : entry?.bookSheet?.cells[d.cell]?.formula
+      out.push({
+        sheet: d.sheet,
+        cell: d.cell,
+        error: d.error,
+        ...(formula !== undefined ? { formula } : {}),
+        ...(d.reason ? { message: d.reason } : {}),
+      })
+    }
+  }
+
   for (let i = 0; i < result.sheets.length; i++) {
     const resSheet = result.sheets[i]
     const bookSheet = book.sheets[i]
-    const cells = Object.entries(resSheet.cells)
-    for (const [addr, cell] of cells) {
+    const addrs = Object.keys(resSheet.cells).sort(compareA1)
+    for (const addr of addrs) {
+      const cell = resSheet.cells[addr]
       if (!isErrorValue(cell.value)) continue
+      const k = `${caseKey(resSheet.name)}\0${addr}`
+      if (seen.has(k)) continue
+      seen.add(k)
       const formula = 'formula' in cell && typeof cell.formula === 'string'
         ? cell.formula
         : bookSheet?.cells[addr]?.formula
-      const issue = session ? session.getCellIssue(resSheet.name, addr) : null
       out.push({
         sheet: resSheet.name,
         cell: addr,
         error: cell.value.error,
         ...(formula !== undefined ? { formula } : {}),
-        ...(issue?.reason ? { message: issue.reason } : {}),
       })
     }
   }
@@ -854,12 +922,12 @@ function diffComputeSnapshots(
     const b = beforeSheetMap.get(k)
     const a = afterSheetMap.get(k)
     const sheetName = a?.result.name ?? b!.result.name
-    const addrs = new Set<string>([
+    const addrs = [...new Set<string>([
       ...Object.keys(b?.result.cells ?? {}),
       ...Object.keys(a?.result.cells ?? {}),
       ...Object.keys(b?.book.cells ?? {}),
       ...Object.keys(a?.book.cells ?? {}),
-    ])
+    ])].sort(compareA1)
     for (const addr of addrs) {
       const bVal: CellValue = b?.result.cells[addr]?.value ?? null
       const aVal: CellValue = a?.result.cells[addr]?.value ?? null
@@ -927,6 +995,71 @@ async function collectVisualMetadata(
   return { chartsBySheet, formattedTextBySheet, issues }
 }
 
+function cloneVisualMetadata(visual: KeptVisualMetadata): KeptVisualMetadata {
+  const chartsBySheet = new Map<string, { name: string; title?: string; families: string[] }[]>()
+  for (const [k, v] of visual.chartsBySheet) {
+    chartsBySheet.set(k, v.map((c) => ({ ...c, families: [...c.families] })))
+  }
+  const formattedTextBySheet = new Map<string, string[]>()
+  for (const [k, v] of visual.formattedTextBySheet) {
+    formattedTextBySheet.set(k, [...v])
+  }
+  return { chartsBySheet, formattedTextBySheet, issues: [...visual.issues] }
+}
+
+function applySheetEventsToVisual(visual: KeptVisualMetadata, events: SheetVisualEvent[]): void {
+  for (const ev of events) {
+    if (ev.kind === 'rename') {
+      const fromKey = caseKey(ev.from)
+      const toKey = caseKey(ev.to)
+      if (fromKey !== toKey) {
+        const charts = visual.chartsBySheet.get(fromKey)
+        if (charts !== undefined) {
+          visual.chartsBySheet.delete(fromKey)
+          visual.chartsBySheet.set(toKey, charts)
+        }
+        const formatted = visual.formattedTextBySheet.get(fromKey)
+        if (formatted !== undefined) {
+          visual.formattedTextBySheet.delete(fromKey)
+          visual.formattedTextBySheet.set(toKey, formatted)
+        }
+      }
+    } else if (ev.kind === 'delete') {
+      const key = caseKey(ev.sheet)
+      visual.chartsBySheet.delete(key)
+      visual.formattedTextBySheet.delete(key)
+    }
+  }
+}
+
+function sheetCachedExtent(
+  sheet: SheetInput,
+  cachedSheet: { cells: Record<string, Pick<XlsxCachedCell, 'value' | 'spill' | 'spillOf'>> } | undefined,
+): { rows: number; columns: number } {
+  let rows = 0
+  let columns = 0
+  const reachRange = (ref: string) => {
+    const parsed = parseRange(ref)
+    if (parsed) {
+      if (parsed.bottom > rows) rows = parsed.bottom
+      if (parsed.right > columns) columns = parsed.right
+    }
+  }
+  for (const addr of Object.keys(sheet.cells)) reachRange(addr)
+  for (const [addr, cc] of Object.entries(cachedSheet?.cells ?? {})) {
+    reachRange(addr)
+    if (cc.spill !== undefined) reachRange(cc.spill)
+  }
+  for (const m of sheet.merges ?? []) reachRange(m)
+  for (const t of sheet.tables ?? []) reachRange(t.range)
+  const looked = layerOf(sheet)?.bounds()
+  if (looked) {
+    if (looked.r2 + 1 > rows) rows = looked.r2 + 1
+    if (looked.c2 + 1 > columns) columns = looked.c2 + 1
+  }
+  return { rows, columns }
+}
+
 function buildInspection(
   book: Book,
   result: ComputeResult | XlsxCached,
@@ -940,7 +1073,7 @@ function buildInspection(
     valuesHash: string
   },
 ): WorkbookInspection {
-  const allErrors = collectErrorsFromResult(result, book, session)
+  const allErrors = collectErrorsFromResult(result, book)
   const errorsBySheet = new Map<string, number>()
   for (const e of allErrors) {
     const k = caseKey(e.sheet)
@@ -962,13 +1095,9 @@ function buildInspection(
       rowCount = extent.rows
       columnCount = extent.columns
     } else {
-      for (const addr of new Set([...Object.keys(sheet.cells), ...Object.keys(resSheet?.cells ?? {})])) {
-        const parsed = parseRange(addr)
-        if (parsed) {
-          if (parsed.bottom > rowCount) rowCount = parsed.bottom
-          if (parsed.right > columnCount) columnCount = parsed.right
-        }
-      }
+      const extent = sheetCachedExtent(sheet, resSheet)
+      rowCount = extent.rows
+      columnCount = extent.columns
     }
 
     const usedRange = rowCount > 0 && columnCount > 0
@@ -976,7 +1105,14 @@ function buildInspection(
       : null
 
     const cellAddrs = new Set([...Object.keys(sheet.cells), ...Object.keys(resSheet?.cells ?? {})])
-    const cellCount = cellAddrs.size
+    let cellCount = 0
+    for (const addr of cellAddrs) {
+      const resCell = resSheet?.cells[addr]
+      const inpCell = sheet.cells[addr]
+      const hasFormula = inpCell?.formula !== undefined || (resCell !== undefined && 'formula' in resCell && resCell.formula !== undefined)
+      const val = resCell !== undefined ? resCell.value : (inpCell?.value ?? null)
+      if (hasFormula || val !== null) cellCount++
+    }
     let formulaCount = 0
     for (const c of Object.values(sheet.cells)) {
       if (c.formula !== undefined) formulaCount++
@@ -1217,17 +1353,8 @@ function readRangeCachedOnly(
   const sheet = book.sheets[index]
   const cachedSheet = cached.sheets[index]
 
-  let maxR = 0
-  let maxC = 0
-  for (const addr of new Set([...Object.keys(sheet.cells), ...Object.keys(cachedSheet?.cells ?? {})])) {
-    const p = parseRange(addr)
-    if (p) {
-      if (p.bottom > maxR) maxR = p.bottom
-      if (p.right > maxC) maxC = p.right
-    }
-  }
-
-  const bounds = resolveRangeBounds(options.range, { rows: maxR, columns: maxC }, maxCells)
+  const extent = sheetCachedExtent(sheet, cachedSheet)
+  const bounds = resolveRangeBounds(options.range, extent, maxCells)
   if (!bounds) {
     return {
       base,
@@ -1241,6 +1368,14 @@ function readRangeCachedOnly(
     }
   }
 
+  const layer = layerOf(sheet)
+  let formatCode: (fmt: string | number) => string
+  try {
+    formatCode = formatCodeIn(options.locale ?? book.locale)
+  } catch {
+    formatCode = enCode
+  }
+
   const cells: WorkbookRangeCell[] = []
   const rows: CellValue[][] | undefined = includeMatrix ? [] : undefined
 
@@ -1249,12 +1384,15 @@ function readRangeCachedOnly(
     for (let c = bounds.left; c <= bounds.right; c++) {
       const addr = cellAddress(r, c)
       const inp = sheet.cells[addr]
+      const look = inp ? undefined : layer?.lookAt(r - 1, c - 1)
       const cc = cachedSheet?.cells[addr]
       const rawVal = cc ? cc.value : (inp?.value !== undefined && typeof inp.value !== 'object' ? inp.value : null)
       const value: CellValue = rawVal ?? null
       if (rowValues) rowValues.push(value)
-      if (!inp && !cc && !includeEmpty) continue
-      const styleObj = inp?.style !== undefined ? book.styles?.[inp.style] : undefined
+      if (!inp && !look && !cc && !includeEmpty) continue
+      const ownStyle = inp?.style ?? look?.style
+      const ownFormat = inp?.numberFormat ?? look?.numberFormat
+      const styleObj = ownStyle !== undefined ? book.styles?.[ownStyle] : undefined
       const nonEmptyStyle = styleObj && Object.keys(styleObj).length > 0 ? styleObj : undefined
       cells.push({
         cell: addr,
@@ -1263,7 +1401,7 @@ function readRangeCachedOnly(
         value,
         type: cellValueType(value),
         ...(inp?.formula !== undefined ? { formula: inp.formula } : {}),
-        ...(inp?.numberFormat !== undefined ? { numberFormat: String(inp.numberFormat) } : {}),
+        ...(ownFormat !== undefined ? { numberFormat: formatCode(ownFormat) } : {}),
         ...(nonEmptyStyle ? { style: nonEmptyStyle } : {}),
         ...(inp?.note !== undefined ? { note: inp.note } : {}),
         ...(inp?.link !== undefined ? { link: inp.link } : {}),
@@ -1323,6 +1461,7 @@ export async function inspectWorkbookImpl(
   const session = createSession(read.book, {
     ...(o.clock !== undefined ? { clock: o.clock as Clock } : {}),
     cached: read.cached,
+    undo: { depth: 0 },
   })
   try {
     const res = session.getResult()
@@ -1374,6 +1513,7 @@ export async function readWorkbookRangeImpl(
   const session = createSession(read.book, {
     ...(o.clock !== undefined ? { clock: o.clock as Clock } : {}),
     cached: read.cached,
+    undo: { depth: 0 },
   })
   try {
     return readRangeFromSession(session, pkg.base, {
@@ -1397,11 +1537,15 @@ export async function createWorkbookImpl(options?: CreateWorkbookOptions): Promi
   if (o.password !== undefined) checkString(o.password, 'options.password')
   const savePassword = checkSavePasswordField(o.savePassword, 'options.savePassword')
   const encryption = checkEncryptionOptions(o.encryption, 'options.encryption')
-  if (o.clock !== undefined) {
-    const c = object(o.clock, 'options.clock', 'a { now, seed } clock object')
-    onlyKeys(c, 'options.clock', ['now', 'seed'])
-    checkString(c.now, 'options.clock.now')
-    checkNumber(c.seed, 'options.clock.seed', Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER)
+  if (o.clock !== undefined) checkClock(o.clock, 'options.clock')
+  if (o.names !== undefined) {
+    const nameList = array(o.names, 'options.names', 'an array of defined names')
+    for (let j = 0; j < nameList.length; j++) {
+      const entry = nameList[j]
+      if (isObject(entry) && typeof entry.name === 'string' && hasCarrierPrefix(entry.name)) {
+        throw new InputError(`options.names[${j}].name`, `reserved internal prefix ${JSON.stringify(CARRIER_PREFIX)}`)
+      }
+    }
   }
 
   const sheetInputs: SheetInput[] = []
@@ -1419,6 +1563,8 @@ export async function createWorkbookImpl(options?: CreateWorkbookOptions): Promi
       const name = checkString(s.name, `${path}.name`)
       const cells: Record<string, CellInput> = {}
       const interpretFormulas = s.interpretFormulas === undefined ? false : (checkBoolean(s.interpretFormulas, `${path}.interpretFormulas`), s.interpretFormulas as boolean)
+      const givenCells = s.cells !== undefined ? object(s.cells, `${path}.cells`, 'a map of A1 cell addresses to CellInput') : undefined
+      const overriddenAddrs = new Set(givenCells ? Object.keys(givenCells).map((k) => k.toUpperCase()) : [])
 
       if (s.rows !== undefined) {
         const matrix = array(s.rows, `${path}.rows`, 'a 2D array of cell values')
@@ -1427,6 +1573,8 @@ export async function createWorkbookImpl(options?: CreateWorkbookOptions): Promi
           for (let c = 0; c < row.length; c++) {
             const addr = cellAddress(r + 1, c + 1)
             const patch = matrixCellToPatch(name, addr, row[c], interpretFormulas, `${path}.rows[${r}][${c}]`)
+            // Explicit `cells` entries take precedence over `rows` (including inline style patches).
+            if (overriddenAddrs.has(addr)) continue
             const cellInput: CellInput = {}
             if (patch.formula !== undefined && patch.formula !== null) {
               cellInput.formula = patch.formula
@@ -1445,8 +1593,7 @@ export async function createWorkbookImpl(options?: CreateWorkbookOptions): Promi
         }
       }
 
-      if (s.cells !== undefined) {
-        const givenCells = object(s.cells, `${path}.cells`, 'a map of A1 cell addresses to CellInput')
+      if (givenCells !== undefined) {
         for (const [addr, cell] of Object.entries(givenCells)) {
           cells[addr] = cell as CellInput
         }
@@ -1474,7 +1621,10 @@ export async function createWorkbookImpl(options?: CreateWorkbookOptions): Promi
     ...(o.dateSystem !== undefined ? { dateSystem: o.dateSystem as DateSystem } : {}),
   }
 
-  const session = createSession(bookInput, o.clock !== undefined ? { clock: o.clock as Clock } : undefined)
+  const session = createSession(bookInput, {
+    ...(o.clock !== undefined ? { clock: o.clock as Clock } : {}),
+    undo: { depth: 0 },
+  })
   try {
     if (pendingOps.length > 0) executeWorkbookOperations(session, pendingOps)
     if (o.operations !== undefined) executeWorkbookOperations(session, o.operations)
@@ -1485,7 +1635,7 @@ export async function createWorkbookImpl(options?: CreateWorkbookOptions): Promi
     })
     const finalPassword = savePassword !== undefined ? (savePassword ?? undefined) : (o.password as string | undefined)
     const { data, encrypted } = await maybeEncryptOutput(written.data, finalPassword, encryption)
-    const errors = collectErrorsFromResult(snap.result, snap.book, session)
+    const errors = collectErrorsFromResult(snap.result, snap.book)
     return {
       data,
       base: sha256BytesHex(data),
@@ -1527,10 +1677,11 @@ export async function previewWorkbookEditImpl(
   const session = createSession(read.book, {
     ...(o.clock !== undefined ? { clock: o.clock as Clock } : {}),
     cached: read.cached,
+    undo: { depth: 0 },
   })
   try {
     const beforeSnap = session.getSnapshot()
-    const errorsBefore = collectErrorsFromResult(beforeSnap.result, beforeSnap.book, session)
+    const errorsBefore = collectErrorsFromResult(beforeSnap.result, beforeSnap.book)
     const trace = executeWorkbookOperations(session, operations)
     const afterSnap = session.getSnapshot()
     if (checkKeepWrite) {
@@ -1541,7 +1692,7 @@ export async function previewWorkbookEditImpl(
         writeValues: true,
       })
     }
-    const errorsAfter = collectErrorsFromResult(afterSnap.result, afterSnap.book, session)
+    const errorsAfter = collectErrorsFromResult(afterSnap.result, afterSnap.book)
     const { newErrors, resolvedErrors } = diffErrorSets(errorsBefore, errorsAfter)
     const diff = diffComputeSnapshots(beforeSnap.book, beforeSnap.result, afterSnap.book, afterSnap.result, maxChanges)
     return {
@@ -1600,10 +1751,11 @@ export async function editWorkbookImpl(
   const session = createSession(read.book, {
     ...(o.clock !== undefined ? { clock: o.clock as Clock } : {}),
     cached: read.cached,
+    undo: { depth: 0 },
   })
   try {
     const beforeSnap = session.getSnapshot()
-    const errorsBefore = collectErrorsFromResult(beforeSnap.result, beforeSnap.book, session)
+    const errorsBefore = collectErrorsFromResult(beforeSnap.result, beforeSnap.book)
     const trace = executeWorkbookOperations(session, operations)
     const afterSnap = session.getSnapshot()
     const written = await writeKept(pkg.plainBytes, afterSnap, {
@@ -1615,7 +1767,7 @@ export async function editWorkbookImpl(
     })
     const outPassword = resolveSavePassword(savePassword, pkg.encrypted, o.password as string | undefined)
     const { data, encrypted } = await maybeEncryptOutput(written.data, outPassword, encryption)
-    const errorsAfter = collectErrorsFromResult(afterSnap.result, afterSnap.book, session)
+    const errorsAfter = collectErrorsFromResult(afterSnap.result, afterSnap.book)
     const { newErrors, resolvedErrors } = diffErrorSets(errorsBefore, errorsAfter)
     const diff = diffComputeSnapshots(beforeSnap.book, beforeSnap.result, afterSnap.book, afterSnap.result, maxChanges)
     return {
@@ -1659,26 +1811,38 @@ export async function verifyWorkbookEditImpl(
   ])
   checkCommonReadFields(o, 'options')
   if (o.beforePassword !== undefined) checkString(o.beforePassword, 'options.beforePassword')
-  if (o.afterPassword !== undefined) checkString(o.afterPassword, 'options.afterPassword')
+  const afterPasswordOpt = checkSavePasswordField(o.afterPassword, 'options.afterPassword')
   const expectedBeforeBase = checkBaseOption(o.expectedBeforeBase, 'options.expectedBeforeBase')
   const expectedAfterBase = checkBaseOption(o.expectedAfterBase, 'options.expectedAfterBase')
   const failOnNewErrors = o.failOnNewErrors === undefined ? true : (checkBoolean(o.failOnNewErrors, 'options.failOnNewErrors'), o.failOnNewErrors as boolean)
   const verifyCachedValues = o.verifyCachedValues === undefined ? true : (checkBoolean(o.verifyCachedValues, 'options.verifyCachedValues'), o.verifyCachedValues as boolean)
   const maxChanges = o.maxChanges === undefined ? DEFAULT_MAX_CHANGES : (checkNumber(o.maxChanges, 'options.maxChanges', 0, 100_000, true), o.maxChanges as number)
 
-  const beforePassword = (o.beforePassword ?? o.password) as string | undefined
-  const afterPassword = (o.afterPassword ?? o.password) as string | undefined
+  // Validate byte-buffer arguments up front so invalid types still throw InputError before corrupt-after handling.
+  const beforeBytes = new Uint8Array(fileBytes(before))
+  const afterBytes = new Uint8Array(fileBytes(after))
 
-  const beforePkg = await openPackage(before, {
+  const beforePassword = (o.beforePassword ?? o.password) as string | undefined
+  const afterPassword = afterPasswordOpt === null ? undefined : (afterPasswordOpt ?? (o.password as string | undefined))
+
+  const beforePkg = await openPackage(beforeBytes, {
     password: beforePassword,
     cryptoLimits: o.cryptoLimits as DecryptLimits | undefined,
     skipIntegrityCheck: o.skipIntegrityCheck as boolean | undefined,
   })
-  const afterPkg = await openPackage(after, {
-    password: afterPassword,
-    cryptoLimits: o.cryptoLimits as DecryptLimits | undefined,
-    skipIntegrityCheck: o.skipIntegrityCheck as boolean | undefined,
-  })
+  const afterBase = sha256BytesHex(afterBytes)
+  const afterEncrypted = isEncryptedWorkbook(afterBytes)
+
+  const readOpts = {
+    ...(o.locale !== undefined ? { locale: o.locale as string | Locale } : {}),
+    ...(o.limits !== undefined ? { limits: o.limits as XlsxLimits } : {}),
+  }
+  const beforeRead = await readXlsx(beforePkg.plainBytes, Object.keys(readOpts).length ? readOpts : undefined)
+
+  const sharedClock: Clock = (o.clock as Clock | undefined) ?? currentClock()
+  const beforeResult = compute(beforeRead.book, { clock: sharedClock, cached: beforeRead.cached })
+  const errorsBefore = collectErrorsFromResult(beforeResult, beforeRead.book)
+  const sheetsBefore = beforeRead.book.sheets.map((s) => s.name)
 
   const findings: WorkbookVerificationFinding[] = []
   if (expectedBeforeBase !== undefined && expectedBeforeBase !== beforePkg.base) {
@@ -1688,26 +1852,68 @@ export async function verifyWorkbookEditImpl(
       message: `Before workbook hash mismatch: expected ${expectedBeforeBase}, got ${beforePkg.base}`,
     })
   }
-  if (expectedAfterBase !== undefined && expectedAfterBase !== afterPkg.base) {
+  if (expectedAfterBase !== undefined && expectedAfterBase !== afterBase) {
     findings.push({
       severity: 'error',
       code: 'AFTER_BASE_MISMATCH',
-      message: `After workbook hash mismatch: expected ${expectedAfterBase}, got ${afterPkg.base}`,
+      message: `After workbook hash mismatch: expected ${expectedAfterBase}, got ${afterBase}`,
     })
   }
 
-  const readOpts = {
-    ...(o.locale !== undefined ? { locale: o.locale as string | Locale } : {}),
-    ...(o.limits !== undefined ? { limits: o.limits as XlsxLimits } : {}),
+  const expectAfterEncrypted =
+    typeof afterPasswordOpt === 'string' ||
+    (afterPasswordOpt === undefined && beforePkg.encrypted && o.password !== undefined)
+  if (expectAfterEncrypted && !afterEncrypted) {
+    findings.push({
+      severity: 'error',
+      code: 'ENCRYPTION_LOST',
+      message: 'Expected after workbook to be encrypted, but it is unencrypted',
+    })
   }
-  const beforeRead = await readXlsx(beforePkg.plainBytes, Object.keys(readOpts).length ? readOpts : undefined)
-  const afterRead = await readXlsx(afterPkg.plainBytes, Object.keys(readOpts).length ? readOpts : undefined)
 
-  const sharedClock: Clock = (o.clock as Clock | undefined) ?? { now: '2026-01-01T00:00:00Z', seed: 1 }
-  const beforeResult = compute(beforeRead.book, { clock: sharedClock, cached: beforeRead.cached })
-  const afterResult = compute(afterRead.book, { clock: sharedClock, cached: afterRead.cached })
+  let afterPkg: OpenedPackage
+  let afterRead: Awaited<ReturnType<typeof readXlsx>>
+  let afterResult: ComputeResult
+  try {
+    afterPkg = await openPackage(afterBytes, {
+      password: afterPassword,
+      cryptoLimits: o.cryptoLimits as DecryptLimits | undefined,
+      skipIntegrityCheck: o.skipIntegrityCheck as boolean | undefined,
+    })
+    afterRead = await readXlsx(afterPkg.plainBytes, Object.keys(readOpts).length ? readOpts : undefined)
+    afterResult = compute(afterRead.book, { clock: sharedClock, cached: afterRead.cached })
+  } catch (err) {
+    findings.push({
+      severity: 'error',
+      code: 'AFTER_READ_FAILED',
+      message: err instanceof Error ? err.message : String(err),
+    })
+    return {
+      ok: false,
+      beforeBase: beforePkg.base,
+      afterBase,
+      baseChanged: beforePkg.base !== afterBase,
+      beforeEncrypted: beforePkg.encrypted,
+      afterEncrypted,
+      sheetsBefore,
+      sheetsAfter: [],
+      addedSheets: [],
+      removedSheets: [],
+      changedCells: [],
+      totalCellChanges: 0,
+      truncated: false,
+      valuesHashBefore: beforeResult.hash,
+      valuesHashAfter: '',
+      errorsBefore,
+      errorsAfter: [],
+      newErrors: [],
+      resolvedErrors: [],
+      cachedMismatches: [],
+      findings,
+      issues: [],
+    }
+  }
 
-  const errorsBefore = collectErrorsFromResult(beforeResult, beforeRead.book)
   const errorsAfter = collectErrorsFromResult(afterResult, afterRead.book)
   const { newErrors, resolvedErrors } = diffErrorSets(errorsBefore, errorsAfter)
 
@@ -1724,40 +1930,76 @@ export async function verifyWorkbookEditImpl(
   }
 
   const cachedMismatches: WorkbookCachedMismatch[] = []
+  const mismatchDetails: string[] = []
   for (let i = 0; i < afterRead.book.sheets.length; i++) {
     const bookSheet = afterRead.book.sheets[i]
     const cachedSheet = afterRead.cached.sheets[i]
     const computedSheet = afterResult.sheets[i]
-    for (const [addr, cellInput] of Object.entries(bookSheet.cells)) {
-      if (cellInput.formula === undefined) continue
+    const addrs = [...new Set<string>([
+      ...Object.keys(bookSheet.cells),
+      ...Object.keys(computedSheet?.cells ?? {}),
+      ...Object.keys(cachedSheet?.cells ?? {}),
+    ])].sort(compareA1)
+
+    for (const addr of addrs) {
+      const cellInput = bookSheet.cells[addr]
       const computedCell: CellResult | undefined = computedSheet?.cells[addr]
-      if (!computedCell) continue
       const cachedCell = cachedSheet?.cells[addr]
       const cachedVal = cachedCell?.value
-      if (cachedVal === undefined || !sameValue(cachedVal, computedCell.value)) {
+
+      if (cellInput?.formula !== undefined) {
+        if (!computedCell) continue
+        const valueMismatch = cachedVal === undefined || !sameValue(cachedVal, computedCell.value)
+        const spillMismatch = cachedCell?.spill !== computedCell.spill
+        if (valueMismatch || spillMismatch) {
+          cachedMismatches.push({
+            sheet: bookSheet.name,
+            cell: addr,
+            cached: cachedVal,
+            computed: computedCell.value,
+          })
+          mismatchDetails.push(
+            spillMismatch && !valueMismatch
+              ? `Cached spill range mismatch at ${bookSheet.name}!${addr} (cached ${cachedCell?.spill ?? 'none'}, computed ${computedCell.spill ?? 'none'})`
+              : `Cached formula value mismatch at ${bookSheet.name}!${addr}`,
+          )
+        }
+      } else if (computedCell?.spillOf !== undefined) {
+        const valueMismatch = cachedVal === undefined || !sameValue(cachedVal, computedCell.value)
+        const ownerMismatch = cachedCell?.spillOf !== computedCell.spillOf
+        if (valueMismatch || ownerMismatch) {
+          cachedMismatches.push({
+            sheet: bookSheet.name,
+            cell: addr,
+            cached: cachedVal,
+            computed: computedCell.value,
+          })
+          mismatchDetails.push(`Cached spilled cell mismatch at ${bookSheet.name}!${addr}`)
+        }
+      } else if (cachedCell?.spillOf !== undefined) {
+        // Orphan cached spilled cell no longer backed by an active spill.
         cachedMismatches.push({
           sheet: bookSheet.name,
           cell: addr,
           cached: cachedVal,
-          computed: computedCell.value,
+          computed: computedCell?.value ?? null,
         })
+        mismatchDetails.push(`Orphan cached spilled cell at ${bookSheet.name}!${addr}`)
       }
     }
   }
 
-  if (cachedMismatches.length > 0) {
-    for (const m of cachedMismatches) {
-      findings.push({
-        severity: verifyCachedValues ? 'error' : 'warning',
-        code: 'CACHED_VALUE_MISMATCH',
-        message: `Cached formula value mismatch at ${m.sheet}!${m.cell}`,
-        sheet: m.sheet,
-        cell: m.cell,
-      })
-    }
+  for (let i = 0; i < cachedMismatches.length; i++) {
+    const m = cachedMismatches[i]
+    findings.push({
+      severity: verifyCachedValues ? 'error' : 'warning',
+      code: 'CACHED_VALUE_MISMATCH',
+      message: mismatchDetails[i],
+      sheet: m.sheet,
+      cell: m.cell,
+    })
   }
 
-  const sheetsBefore = beforeRead.book.sheets.map((s) => s.name)
   const sheetsAfter = afterRead.book.sheets.map((s) => s.name)
   const beforeKeySet = new Set(sheetsBefore.map(caseKey))
   const afterKeySet = new Set(sheetsAfter.map(caseKey))
@@ -1795,7 +2037,8 @@ export async function verifyWorkbookEditImpl(
 interface SessionFrame {
   book: Book
   clock: Clock
-  revision: number
+  stateId: number
+  visual: KeptVisualMetadata
 }
 
 /** Implementation of `openWorkbookSession`. */
@@ -1812,11 +2055,12 @@ export async function openWorkbookSessionImpl(
   const openPassword = o.password as string | undefined
   const openLocale = o.locale as string | Locale | undefined
   const openLimits = o.limits as XlsxLimits | undefined
+  const openCryptoLimits = o.cryptoLimits as DecryptLimits | undefined
 
   const pkg = await openPackage(input, {
     base: expectedBase,
     password: openPassword,
-    cryptoLimits: o.cryptoLimits as DecryptLimits | undefined,
+    cryptoLimits: openCryptoLimits,
     skipIntegrityCheck: o.skipIntegrityCheck as boolean | undefined,
   })
   const readOpts = {
@@ -1824,32 +2068,31 @@ export async function openWorkbookSessionImpl(
     ...(openLimits !== undefined ? { limits: openLimits } : {}),
   }
   const read = await openKept(pkg.plainBytes, Object.keys(readOpts).length ? readOpts : undefined)
-  const visual = await collectVisualMetadata(pkg.plainBytes, openLimits, read.issues)
+  let visual = await collectVisualMetadata(pkg.plainBytes, openLimits, read.issues)
 
-  let inner: Session = createSession(read.book, {
-    ...(o.clock !== undefined ? { clock: o.clock as Clock } : {}),
-    cached: read.cached,
-  })
+  const createInnerSession = (book: Book, clock?: Clock): Session =>
+    createSession(book, {
+      ...(clock !== undefined ? { clock } : {}),
+      cached: read.cached,
+      undo: { depth: 0 },
+    })
+
+  let inner: Session = createInnerSession(read.book, o.clock as Clock | undefined)
 
   let currentBase = pkg.base
   let currentEncrypted = pkg.encrypted
   let currentEncryption = pkg.encryption
   let currentPassword = openPassword
   let revision = 0
-  let savedRevision = 0
+  let nextStateId = 1
+  let currentStateId = 0
+  let savedStateId = 0
   let closed = false
   const undoStack: SessionFrame[] = []
   const redoStack: SessionFrame[] = []
 
   const ensureOpen = () => {
     if (closed) throw new AgentError('SESSION_CLOSED', 'Workbook session is closed')
-  }
-
-  const restoreFrame = (frame: SessionFrame) => {
-    const prev = inner
-    inner = createSession(frame.book, { clock: frame.clock })
-    prev.close()
-    revision = frame.revision
   }
 
   const sessionApi: WorkbookSession = {
@@ -1860,7 +2103,7 @@ export async function openWorkbookSessionImpl(
       return revision
     },
     get dirty() {
-      return revision !== savedRevision
+      return currentStateId !== savedStateId
     },
     get encrypted() {
       return currentEncrypted
@@ -1905,12 +2148,12 @@ export async function openWorkbookSessionImpl(
       const maxChanges = ao.maxChanges === undefined ? DEFAULT_MAX_CHANGES : (checkNumber(ao.maxChanges, 'options.maxChanges', 0, 100_000, true), ao.maxChanges as number)
 
       const beforeSnap = inner.getSnapshot()
-      const trial = createSession(beforeSnap.book, { clock: inner.clock })
+      const trial = createInnerSession(beforeSnap.book, inner.clock)
       try {
-        const errorsBefore = collectErrorsFromResult(beforeSnap.result, beforeSnap.book, trial)
+        const errorsBefore = collectErrorsFromResult(beforeSnap.result, beforeSnap.book)
         const trace = executeWorkbookOperations(trial, operations)
         const afterSnap = trial.getSnapshot()
-        const errorsAfter = collectErrorsFromResult(afterSnap.result, afterSnap.book, trial)
+        const errorsAfter = collectErrorsFromResult(afterSnap.result, afterSnap.book)
         const { newErrors, resolvedErrors } = diffErrorSets(errorsBefore, errorsAfter)
         const diff = diffComputeSnapshots(beforeSnap.book, beforeSnap.result, afterSnap.book, afterSnap.result, maxChanges)
         return {
@@ -1942,30 +2185,63 @@ export async function openWorkbookSessionImpl(
       onlyOptions(ao, 'options', ['base', 'maxChanges'])
       assertBaseMatches(currentBase, checkBaseOption(ao.base, 'options.base'))
       const maxChanges = ao.maxChanges === undefined ? DEFAULT_MAX_CHANGES : (checkNumber(ao.maxChanges, 'options.maxChanges', 0, 100_000, true), ao.maxChanges as number)
+      const ops = array(operations, 'operations', 'an array of workbook patch operations')
 
       const beforeSnap: BookSnapshot = inner.getSnapshot()
-      const beforeClock = inner.clock
-      const beforeRevision = revision
-      const errorsBefore = collectErrorsFromResult(beforeSnap.result, beforeSnap.book, inner)
+      const errorsBefore = collectErrorsFromResult(beforeSnap.result, beforeSnap.book)
+      if (ops.length === 0) {
+        const sheetNamesBefore = beforeSnap.book.sheets.map((s) => s.name)
+        return {
+          base: currentBase,
+          revision,
+          history: { undo: undoStack.length, redo: redoStack.length },
+          operationsApplied: 0,
+          sheetsBefore: sheetNamesBefore,
+          sheetsAfter: sheetNamesBefore,
+          changedCells: [],
+          totalCellChanges: 0,
+          truncated: false,
+          recalculated: false,
+          valuesHashBefore: beforeSnap.result.hash,
+          valuesHashAfter: beforeSnap.result.hash,
+          errorsBefore,
+          errorsAfter: errorsBefore,
+          newErrors: [],
+          resolvedErrors: [],
+          layoutChanged: [],
+          structureChanges: [],
+        }
+      }
+
+      const beforeFrame: SessionFrame = {
+        book: beforeSnap.book,
+        clock: inner.clock,
+        stateId: currentStateId,
+        visual: cloneVisualMetadata(visual),
+      }
 
       let trace: ReturnType<typeof executeWorkbookOperations>
       try {
-        trace = executeWorkbookOperations(inner, operations)
+        trace = executeWorkbookOperations(inner, ops)
       } catch (err) {
         // Atomic rollback: restore pre-batch workbook snapshot so no partial edits or stack mutations leak.
-        restoreFrame({ book: beforeSnap.book, clock: beforeClock, revision: beforeRevision })
+        const prev = inner
+        inner = createInnerSession(beforeFrame.book, beforeFrame.clock)
+        prev.close()
         throw err
       }
 
+      applySheetEventsToVisual(visual, trace.sheetEvents)
       if (maxUndo > 0) {
-        undoStack.push({ book: beforeSnap.book, clock: beforeClock, revision: beforeRevision })
+        undoStack.push(beforeFrame)
         while (undoStack.length > maxUndo) undoStack.shift()
       }
       redoStack.length = 0
+      currentStateId = nextStateId++
       revision++
 
       const afterSnap = inner.getSnapshot()
-      const errorsAfter = collectErrorsFromResult(afterSnap.result, afterSnap.book, inner)
+      const errorsAfter = collectErrorsFromResult(afterSnap.result, afterSnap.book)
       const { newErrors, resolvedErrors } = diffErrorSets(errorsBefore, errorsAfter)
       const diff = diffComputeSnapshots(beforeSnap.book, beforeSnap.result, afterSnap.book, afterSnap.result, maxChanges)
 
@@ -1993,33 +2269,78 @@ export async function openWorkbookSessionImpl(
 
     undo(): WorkbookSessionUndoResult | null {
       ensureOpen()
-      const prev = undoStack.pop()
-      if (!prev) return null
-      redoStack.push({ book: inner.getSnapshot().book, clock: inner.clock, revision })
-      restoreFrame(prev)
-      const snap = inner.getSnapshot()
+      if (undoStack.length === 0) return null
+      const prev = undoStack[undoStack.length - 1]
+      const currentFrame: SessionFrame = {
+        book: inner.getSnapshot().book,
+        clock: inner.clock,
+        stateId: currentStateId,
+        visual: cloneVisualMetadata(visual),
+      }
+      const nextInner = createInnerSession(prev.book, prev.clock)
+      let snap: BookSnapshot
+      let errors: WorkbookCellError[]
+      try {
+        snap = nextInner.getSnapshot()
+        errors = collectErrorsFromResult(snap.result, snap.book)
+      } catch (err) {
+        nextInner.close()
+        throw err
+      }
+      const oldInner = inner
+      inner = nextInner
+      oldInner.close()
+      undoStack.pop()
+      redoStack.push(currentFrame)
+      currentStateId = prev.stateId
+      visual = cloneVisualMetadata(prev.visual)
+      revision++
       return {
         revision,
         history: { undo: undoStack.length, redo: redoStack.length },
         valuesHash: snap.result.hash,
         sheets: snap.book.sheets.map((s) => s.name),
-        errors: collectErrorsFromResult(snap.result, snap.book, inner),
+        errors,
       }
     },
 
     redo(): WorkbookSessionUndoResult | null {
       ensureOpen()
-      const next = redoStack.pop()
-      if (!next) return null
-      undoStack.push({ book: inner.getSnapshot().book, clock: inner.clock, revision })
-      restoreFrame(next)
-      const snap = inner.getSnapshot()
+      if (redoStack.length === 0) return null
+      const next = redoStack[redoStack.length - 1]
+      const currentFrame: SessionFrame = {
+        book: inner.getSnapshot().book,
+        clock: inner.clock,
+        stateId: currentStateId,
+        visual: cloneVisualMetadata(visual),
+      }
+      const nextInner = createInnerSession(next.book, next.clock)
+      let snap: BookSnapshot
+      let errors: WorkbookCellError[]
+      try {
+        snap = nextInner.getSnapshot()
+        errors = collectErrorsFromResult(snap.result, snap.book)
+      } catch (err) {
+        nextInner.close()
+        throw err
+      }
+      const oldInner = inner
+      inner = nextInner
+      oldInner.close()
+      redoStack.pop()
+      if (maxUndo > 0) {
+        undoStack.push(currentFrame)
+        while (undoStack.length > maxUndo) undoStack.shift()
+      }
+      currentStateId = next.stateId
+      visual = cloneVisualMetadata(next.visual)
+      revision++
       return {
         revision,
         history: { undo: undoStack.length, redo: redoStack.length },
         valuesHash: snap.result.hash,
         sheets: snap.book.sheets.map((s) => s.name),
-        errors: collectErrorsFromResult(snap.result, snap.book, inner),
+        errors,
       }
     },
 
@@ -2031,8 +2352,12 @@ export async function openWorkbookSessionImpl(
       const encryption = checkEncryptionOptions(so.encryption, 'options.encryption')
       const writeValues = so.writeValues === undefined ? true : (checkBoolean(so.writeValues, 'options.writeValues'), so.writeValues as boolean)
       if (so.prefixes !== undefined) checkOneOf(so.prefixes, 'options.prefixes', ['keep', 'repair'])
+      if (so.locale !== undefined) optionalLocale(so.locale, 'options.locale')
 
+      const savedAtStateId = currentStateId
+      const savedAtRevision = revision
       const snap = inner.getSnapshot()
+      const errors = collectErrorsFromResult(snap.result, snap.book)
       const written = await writeKept(pkg.plainBytes, snap, {
         ...(so.locale !== undefined ? { locale: so.locale as string | Locale } : openLocale !== undefined ? { locale: openLocale } : {}),
         ...(openLimits !== undefined ? { limits: openLimits } : {}),
@@ -2042,21 +2367,23 @@ export async function openWorkbookSessionImpl(
       })
       const outPassword = resolveSavePassword(savePassword, currentEncrypted, currentPassword)
       const { data, encrypted } = await maybeEncryptOutput(written.data, outPassword, encryption)
-      const beforeBase = currentBase
       const afterBase = sha256BytesHex(data)
+      const nextEncryption = encrypted ? inspectWorkbookEncryption(data, openCryptoLimits) : undefined
+      ensureOpen()
+      const beforeBase = currentBase
       currentBase = afterBase
       currentEncrypted = encrypted
       currentPassword = outPassword
-      currentEncryption = encrypted ? inspectWorkbookEncryption(data) : undefined
-      savedRevision = revision
+      currentEncryption = nextEncryption
+      savedStateId = savedAtStateId
       return {
         data,
         beforeBase,
         base: afterBase,
         encrypted,
-        revision,
+        revision: savedAtRevision,
         valuesHash: snap.result.hash,
-        errors: collectErrorsFromResult(snap.result, snap.book, inner),
+        errors,
         issues: written.issues,
       }
     },

@@ -8,9 +8,10 @@ import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
 import { describe, expect, it } from 'vitest'
-import { InputError } from '../src/index.js'
+import { compute, InputError, type BookInput } from '../src/index.js'
 import { CryptoError, isEncryptedWorkbook } from '../src/xlsx-crypto.js'
-import { writeXlsx } from '../src/xlsx.js'
+import { openKept } from '../src/xlsx-keep.js'
+import { readXlsx, writeXlsx } from '../src/xlsx.js'
 import { libUrl } from './fixtures/target.js'
 import {
   AgentError,
@@ -402,11 +403,12 @@ describe('xlcalc/agent', () => {
     expect(session.history).toEqual({ undo: 1, redo: 0 })
     expect(session.readRange({ sheet: 'Plan', range: 'A3' }).rows).toEqual([[120]])
 
-    // Undo batch 1 (now redo stack has 1 entry)
+    // Undo batch 1 (now redo stack has 1 entry, revision stays strictly monotonic)
     const undone = session.undo()
     expect(undone).not.toBeNull()
     expect(undone?.sheets).toEqual(['Plan'])
-    expect(session.revision).toBe(0)
+    expect(session.revision).toBe(2)
+    expect(session.dirty).toBe(false)
     expect(session.history).toEqual({ undo: 0, redo: 1 })
     expect(session.readRange({ sheet: 'Plan', range: 'A3' }).rows).toEqual([[30]])
 
@@ -417,7 +419,7 @@ describe('xlcalc/agent', () => {
         { op: 'deleteSheet', sheet: 'Plan' },
       ]),
     ).toThrow(AgentError)
-    expect(session.revision).toBe(0)
+    expect(session.revision).toBe(2)
     expect(session.history).toEqual({ undo: 0, redo: 1 })
     expect(session.readRange({ sheet: 'Plan', range: 'A1:A3' }).rows).toEqual([[10], [20], [30]])
 
@@ -425,7 +427,8 @@ describe('xlcalc/agent', () => {
     const redone = session.redo()
     expect(redone).not.toBeNull()
     expect(redone?.sheets).toEqual(['Plan', 'Extra'])
-    expect(session.revision).toBe(1)
+    expect(session.revision).toBe(3)
+    expect(session.dirty).toBe(true)
     expect(session.readRange({ sheet: 'Plan', range: 'A3' }).rows).toEqual([[120]])
 
     // Save encrypted, then edit again and save preserving encryption
@@ -554,4 +557,499 @@ describe('xlcalc/agent', () => {
       expect(loaded.filter((f) => /\/agent(?:-[\w-]+)?\.(?:ts|js)$/.test(f)), entry).toEqual([])
     }
   }, 60_000)
+
+  it('reports CYCLE diagnostics across create, inspect, preview, edit, verify, and session (P0.1)', async () => {
+    const cyclicCreated = await createWorkbook({
+      clock: CLOCK,
+      sheets: [{ name: 'Loop', cells: { A1: { formula: 'B1+1' }, B1: { formula: 'A1+1' } } }],
+    })
+    expect(cyclicCreated.errors.length).toBeGreaterThanOrEqual(2)
+    expect(cyclicCreated.errors.every((e) => e.error === 'CYCLE' && typeof e.message === 'string' && e.message.length > 0)).toBe(true)
+
+    const inspected = await inspectWorkbook(cyclicCreated.data, { clock: CLOCK })
+    expect(inspected.totals.errors).toBeGreaterThanOrEqual(2)
+    expect(inspected.sheets[0].errorCount).toBeGreaterThanOrEqual(2)
+    expect(inspected.errors.some((e) => e.cell === 'A1' && e.error === 'CYCLE' && !!e.message)).toBe(true)
+
+    const clean = await createWorkbook({
+      clock: CLOCK,
+      sheets: [{ name: 'S', cells: { A1: { value: 1 }, B1: { formula: 'A1+1' } } }],
+    })
+    const cycleOps = [{ op: 'setCell' as const, sheet: 'S', cell: 'A1', formula: 'B1+1' }]
+
+    const preview = await previewWorkbookEdit(clean.data, cycleOps, { base: clean.base, clock: CLOCK })
+    expect(preview.newErrors.some((e) => e.error === 'CYCLE' && !!e.message)).toBe(true)
+
+    const edited = await editWorkbook(clean.data, cycleOps, { base: clean.base, clock: CLOCK })
+    expect(edited.newErrors.some((e) => e.error === 'CYCLE' && !!e.message)).toBe(true)
+
+    const verified = await verifyWorkbookEdit(clean.data, edited.data, { clock: CLOCK })
+    expect(verified.ok).toBe(false)
+    expect(verified.newErrors.some((e) => e.error === 'CYCLE')).toBe(true)
+    expect(verified.findings.some((f) => f.code === 'NEW_FORMULA_ERROR' && f.severity === 'error')).toBe(true)
+
+    const session = await openWorkbookSession(clean.data, { clock: CLOCK })
+    try {
+      const applied = session.apply(cycleOps)
+      expect(applied.newErrors.some((e) => e.error === 'CYCLE')).toBe(true)
+      expect(session.inspect().errors.some((e) => e.error === 'CYCLE')).toBe(true)
+      const undone = session.undo()
+      expect(undone?.errors).toEqual([])
+    } finally {
+      session.close()
+    }
+  })
+
+  it('verifies spilled cells, anchor spill ranges, and orphan cached spill cells in verifyWorkbookEdit (P0.2)', async () => {
+    const baseWb = await createWorkbook({
+      clock: CLOCK,
+      sheets: [{ name: 'Spill', cells: { A1: { formula: 'SEQUENCE(3)' } } }],
+    })
+    const validEdit = await editWorkbook(baseWb.data, [
+      { op: 'setCell', sheet: 'Spill', cell: 'C1', value: 'ok' },
+    ], { base: baseWb.base, clock: CLOCK })
+    const validCheck = await verifyWorkbookEdit(baseWb.data, validEdit.data, { clock: CLOCK })
+    expect(validCheck.ok).toBe(true)
+    expect(validCheck.cachedMismatches).toEqual([])
+
+    // 1. Stale cached value in a spilled cell (A2) while anchor A1 value and spill range match
+    const staleSpillValueBook = { sheets: [{ name: 'Spill', cells: { A1: { formula: 'SEQUENCE(3)' } } }] }
+    const staleSpillValueBytes = (await writeXlsx({
+      book: staleSpillValueBook,
+      result: {
+        sheets: [{
+          name: 'Spill',
+          cells: {
+            A1: { value: 1, spill: 'A1:A3' },
+            A2: { value: 999, spillOf: 'A1' },
+            A3: { value: 3, spillOf: 'A1' },
+          },
+        }],
+      },
+    }, { values: 'require' })).data
+    const spillValCheck = await verifyWorkbookEdit(baseWb.data, staleSpillValueBytes, { clock: CLOCK })
+    expect(spillValCheck.ok).toBe(false)
+    expect(spillValCheck.cachedMismatches.some((m) => m.cell === 'A2' && m.cached === 999 && m.computed === 2)).toBe(true)
+
+    // 2. Anchor spill range mismatch + orphan cached spilled cell (formula now yields SEQUENCE(2), cache still has A1:A3 + A3)
+    const shrunkSpillBook = { sheets: [{ name: 'Spill', cells: { A1: { formula: 'SEQUENCE(2)' } } }] }
+    const orphanSpillBytes = (await writeXlsx({
+      book: shrunkSpillBook,
+      result: {
+        sheets: [{
+          name: 'Spill',
+          cells: {
+            A1: { value: 1, spill: 'A1:A3' },
+            A2: { value: 2, spillOf: 'A1' },
+            A3: { value: 3, spillOf: 'A1' },
+          },
+        }],
+      },
+    }, { values: 'require' })).data
+    const orphanCheck = await verifyWorkbookEdit(baseWb.data, orphanSpillBytes, { clock: CLOCK })
+    expect(orphanCheck.ok).toBe(false)
+    expect(orphanCheck.cachedMismatches.some((m) => m.cell === 'A1')).toBe(true)
+    expect(orphanCheck.cachedMismatches.some((m) => m.cell === 'A3' && m.cached === 3 && m.computed === null)).toBe(true)
+    expect(orphanCheck.findings.filter((f) => f.code === 'CACHED_VALUE_MISMATCH' && f.severity === 'error').length).toBeGreaterThanOrEqual(2)
+  })
+
+  it('returns ok: false without throwing on corrupt after while keeping InputError on invalid args (P0.3)', async () => {
+    const wb = await createWorkbook({
+      clock: CLOCK,
+      sheets: [{ name: 'S', cells: { A1: { value: 1 } } }],
+    })
+    const garbage = new Uint8Array([0x01, 0x02, 0x03, 0x04, 0x05])
+    const corruptReport = await verifyWorkbookEdit(wb.data, garbage, { clock: CLOCK })
+    expect(corruptReport.ok).toBe(false)
+    expect(corruptReport.afterBase).toBe(nodeSha256(garbage))
+    expect(corruptReport.findings.some((f) => f.severity === 'error' && f.code === 'AFTER_READ_FAILED')).toBe(true)
+
+    // Encrypted after with wrong password also returns ok: false rather than throwing
+    const enc = await createWorkbook({
+      clock: CLOCK,
+      sheets: [{ name: 'S', cells: { A1: { value: 2 } } }],
+      password: 'right-pw',
+      encryption: FAST_CRYPTO,
+    })
+    const wrongPwReport = await verifyWorkbookEdit(wb.data, enc.data, { afterPassword: 'wrong-pw', clock: CLOCK })
+    expect(wrongPwReport.ok).toBe(false)
+    expect(wrongPwReport.afterEncrypted).toBe(true)
+    expect(wrongPwReport.findings.some((f) => f.severity === 'error' && f.code === 'AFTER_READ_FAILED')).toBe(true)
+
+    // Invalid argument types and unknown options still reject with InputError
+    await expect(verifyWorkbookEdit(wb.data, 'not-bytes' as never)).rejects.toBeInstanceOf(InputError)
+    await expect(verifyWorkbookEdit('not-bytes' as never, wb.data)).rejects.toBeInstanceOf(InputError)
+    await expect(verifyWorkbookEdit(wb.data, wb.data, { afterPassword: 123 as never })).rejects.toBeInstanceOf(InputError)
+    await expect(verifyWorkbookEdit(wb.data, wb.data, { bogus: true } as never)).rejects.toBeInstanceOf(InputError)
+  })
+
+  it('detects encryption loss in verifyWorkbookEdit and allows explicit afterPassword: null (P0.4)', async () => {
+    const encBefore = await createWorkbook({
+      clock: CLOCK,
+      sheets: [{ name: 'Vault', cells: { A1: { value: 10 }, B1: { formula: 'A1*2' } } }],
+      password: 'pw1',
+      encryption: FAST_CRYPTO,
+    })
+    const plainAfter = await editWorkbook(encBefore.data, [
+      { op: 'setCell', sheet: 'Vault', cell: 'A1', value: 12 },
+    ], { base: encBefore.base, password: 'pw1', savePassword: null, clock: CLOCK })
+    expect(plainAfter.encrypted).toBe(false)
+
+    // Shared password on encrypted before without afterPassword: null flags ENCRYPTION_LOST
+    const lostShared = await verifyWorkbookEdit(encBefore.data, plainAfter.data, { password: 'pw1', clock: CLOCK })
+    expect(lostShared.ok).toBe(false)
+    expect(lostShared.beforeEncrypted).toBe(true)
+    expect(lostShared.afterEncrypted).toBe(false)
+    expect(lostShared.findings.some((f) => f.code === 'ENCRYPTION_LOST' && f.severity === 'error')).toBe(true)
+
+    // Explicit afterPassword: null opts in to intentional decryption
+    const intentional = await verifyWorkbookEdit(encBefore.data, plainAfter.data, { password: 'pw1', afterPassword: null, clock: CLOCK })
+    expect(intentional.ok).toBe(true)
+    expect(intentional.findings).toEqual([])
+
+    // Explicit afterPassword string when after is unencrypted also flags ENCRYPTION_LOST
+    const plainBefore = await createWorkbook({
+      clock: CLOCK,
+      sheets: [{ name: 'Vault', cells: { A1: { value: 10 }, B1: { formula: 'A1*2' } } }],
+    })
+    const lostExplicit = await verifyWorkbookEdit(plainBefore.data, plainAfter.data, { afterPassword: 'pw2', clock: CLOCK })
+    expect(lostExplicit.ok).toBe(false)
+    expect(lostExplicit.findings.some((f) => f.code === 'ENCRYPTION_LOST' && f.severity === 'error')).toBe(true)
+  })
+
+  it('tracks WorkbookSession monotonic revision, exact dirty across save/undo/redo/branch, and no-op apply([]) (P0.5)', async () => {
+    const wb = await createWorkbook({
+      clock: CLOCK,
+      sheets: [{ name: 'S', cells: { A1: { value: 1 } } }],
+    })
+    const session = await openWorkbookSession(wb.data, { clock: CLOCK })
+    try {
+      // No-op apply([]) at start leaves revision/history/dirty untouched
+      const noop0 = session.apply([])
+      expect(noop0.operationsApplied).toBe(0)
+      expect(noop0.revision).toBe(0)
+      expect(session.revision).toBe(0)
+      expect(session.dirty).toBe(false)
+      expect(session.history).toEqual({ undo: 0, redo: 0 })
+
+      // apply(A) -> save() -> undo() -> redo() => dirty === false
+      const a = session.apply([{ op: 'setCell', sheet: 'S', cell: 'A1', value: 10 }])
+      expect(a.revision).toBe(1)
+      expect(session.dirty).toBe(true)
+
+      const saved = await session.save()
+      expect(saved.revision).toBe(1)
+      expect(session.dirty).toBe(false)
+
+      const u1 = session.undo()
+      expect(u1?.revision).toBe(2)
+      expect(session.revision).toBe(2)
+      expect(session.dirty).toBe(true)
+      expect(session.history).toEqual({ undo: 0, redo: 1 })
+
+      // No-op apply([]) after undo preserves redo stack, revision, and dirty
+      const noopAfterUndo = session.apply([])
+      expect(noopAfterUndo.revision).toBe(2)
+      expect(session.history).toEqual({ undo: 0, redo: 1 })
+      expect(session.dirty).toBe(true)
+
+      const r1 = session.redo()
+      expect(r1?.revision).toBe(3)
+      expect(session.revision).toBe(3)
+      expect(session.dirty).toBe(false)
+
+      // undo() -> apply(B) => dirty === true (new state differs from saved state!)
+      const u2 = session.undo()
+      expect(u2?.revision).toBe(4)
+      expect(session.dirty).toBe(true)
+
+      const b = session.apply([{ op: 'setCell', sheet: 'S', cell: 'A1', value: 99 }])
+      expect(b.revision).toBe(5)
+      expect(session.revision).toBe(5)
+      expect(session.dirty).toBe(true)
+      expect(session.history).toEqual({ undo: 1, redo: 0 })
+    } finally {
+      session.close()
+    }
+  })
+
+  it('protects real keep-carrier names case-insensitively across inspect, create, defineName, and deleteName (P0.6)', async () => {
+    const chartFixture = new Uint8Array(await readFile(new URL('./excel/keep/open/chart-values.xlsx', import.meta.url)))
+    const kept = await openKept(chartFixture)
+    const realCarriers = (kept.book.names ?? []).filter((n) => n.hidden && n.scope === undefined && n.name.toLowerCase().startsWith('_xlcalc.keep.'))
+    expect(realCarriers.length).toBeGreaterThan(0)
+    const carrierUpper = realCarriers[0].name.toUpperCase()
+
+    // inspectWorkbook hides workbook-scoped keep carriers
+    const inspected = await inspectWorkbook(chartFixture, { clock: CLOCK })
+    expect(inspected.names.some((n) => n.name.toLowerCase().startsWith('_xlcalc.keep.'))).toBe(false)
+
+    // defineName and deleteName refuse _xlcalc.keep.* and _XLCALC.KEEP.* with InputError
+    await expect(editWorkbook(chartFixture, [
+      { op: 'defineName', name: '_XLCALC.KEEP.SPOOF', ref: '1' },
+    ], { clock: CLOCK })).rejects.toBeInstanceOf(InputError)
+
+    await expect(editWorkbook(chartFixture, [
+      { op: 'deleteName', name: carrierUpper },
+    ], { clock: CLOCK })).rejects.toBeInstanceOf(InputError)
+
+    await expect(createWorkbook({
+      names: [{ name: '_XLCALC.KEEP.BAD', ref: '1' }],
+    })).rejects.toBeInstanceOf(InputError)
+
+    // Normal name operations preserve all real keep carriers
+    const edited = await editWorkbook(chartFixture, [
+      { op: 'defineName', name: 'UserRate', ref: '0.25' },
+      { op: 'deleteName', name: 'UserRate' },
+    ], { clock: CLOCK })
+    const keptAfter = await openKept(edited.data)
+    const carriersAfter = (keptAfter.book.names ?? []).filter((n) => n.hidden && n.scope === undefined && n.name.toLowerCase().startsWith('_xlcalc.keep.'))
+    expect(carriersAfter.map((n) => n.name)).toEqual(realCarriers.map((n) => n.name))
+  })
+
+  it('preserves filtered hidden rows, row/column style inheritance, tables, rules, and sheet-scoped names in copySheet (P0.7)', async () => {
+    const bookInput: BookInput = {
+      styles: [
+        { font: { bold: true } },
+        { fill: { color: '#EEEEEE' } },
+      ],
+      sheets: [
+        {
+          name: 'Filtered',
+          columns: { A: { style: 0, width: 18 } },
+          rows: { '2': { style: 1, height: 22 }, '3': { hidden: true } },
+          filtered: true,
+          autoFilter: { range: 'A1:B4' },
+          sort: { range: 'A2:B4', conditions: [{ range: 'B2:B4' }] },
+          protection: { sort: true, autoFilter: true },
+          validations: [{ range: 'B2:B4', type: 'whole' as const, operator: 'greaterThanOrEqual' as const, formula1: '0' }],
+          conditionalFormats: [{ ranges: ['B2:B4'], type: 'cellIs' as const, operator: 'greaterThan' as const, formulas: ['15'], style: { font: { bold: true } } }],
+          tables: [{ name: 'Sales', range: 'D1:E3', columns: [{ name: 'Item' }, { name: 'Amount' }] }],
+          cells: {
+            A1: { value: 'Name' },
+            B1: { value: 'Val' },
+            A2: { value: 'Keep1' },
+            B2: { value: 10 },
+            A3: { value: 'HiddenRow' },
+            B3: { value: 20 },
+            A4: { value: 'Keep2' },
+            B4: { value: 30 },
+            D1: { value: 'Item' },
+            E1: { value: 'Amount' },
+            D2: { value: 'Pen' },
+            E2: { value: 5 },
+            D3: { value: 'Book' },
+            E3: { value: 15 },
+            F1: { formula: 'SUM(Sales[Amount])' },
+            F2: { formula: 'LocalFactor*2' },
+          },
+        },
+        {
+          name: 'HiddenSrc',
+          hidden: true as const,
+          cells: { A1: { value: 'secret' } },
+        },
+      ],
+      names: [
+        { name: 'LocalFactor', ref: 'Filtered!$B$2', scope: 'Filtered' },
+      ],
+    }
+    const res = compute(bookInput, { clock: CLOCK })
+    const initial = (await writeXlsx({ book: bookInput, result: res }, { values: 'require' })).data
+
+    const edited = await editWorkbook(initial, [
+      { op: 'copySheet', sheet: 'Filtered', name: 'Copied' },
+      { op: 'copySheet', sheet: 'HiddenSrc', name: 'HiddenCopy' },
+    ], { clock: CLOCK })
+
+    const reread = await readXlsx(edited.data)
+    const copied = reread.book.sheets.find((s) => s.name === 'Copied')!
+    expect(copied).toBeDefined()
+
+    // Hidden filtered row 3 is preserved in place without shifting row 4
+    expect(copied.cells.A3?.value).toBe('HiddenRow')
+    expect(copied.cells.B3?.value).toBe(20)
+    expect(copied.cells.A4?.value).toBe('Keep2')
+    expect(copied.cells.B4?.value).toBe(30)
+    expect(copied.filtered).toBe(true)
+    expect(copied.rows?.['3']?.hidden).toBe(true)
+    expect(copied.autoFilter?.range).toBe('A1:B4')
+    expect(copied.protection?.sort).toBe(true)
+    expect(copied.protection?.autoFilter).toBe(true)
+    expect(copied.validations?.length).toBe(1)
+    expect(copied.conditionalFormats?.length).toBe(1)
+
+    // Column/row style inheritance is not baked onto plain cells
+    expect(copied.columns?.A?.style).toBeDefined()
+    expect(copied.cells.A4?.style).toBeUndefined()
+
+    // Table cloned with unique name and formula rewritten to new table
+    expect(copied.tables?.length).toBe(1)
+    expect(copied.tables![0].name).toBe('Sales_2')
+    expect(copied.cells.F1?.formula).toBe('SUM(Sales_2[Amount])')
+
+    // Sheet-scoped name cloned to Copied and rewritten to Copied!$B$2
+    const copiedName = (reread.book.names ?? []).find((n) => n.name === 'LocalFactor' && n.scope === 'Copied')
+    expect(copiedName).toBeDefined()
+    expect(copiedName?.ref).toContain('Copied')
+
+    // Hidden sheet copy preserves hidden state
+    const hiddenCopy = reread.book.sheets.find((s) => s.name === 'HiddenCopy')!
+    expect(hiddenCopy.hidden).toBe(true)
+
+    const rangeCheck = await readWorkbookRange(edited.data, { sheet: 'Copied', range: 'F1:F2', clock: CLOCK })
+    expect(rangeCheck.rows).toEqual([[20], [20]])
+  })
+
+  it('isolates caller Uint8Array mutations, handles cached-only extent/formats, and uses system clock for TODAY() (P1.8-P1.10)', async () => {
+    // P1.8: mutating input buffer after openWorkbookSession does not corrupt session or saved output
+    const created = await createWorkbook({
+      clock: CLOCK,
+      sheets: [{ name: 'Iso', cells: { A1: { value: 7 }, A2: { formula: 'A1*3' } } }],
+    })
+    const callerBuf = created.data.slice()
+    const session = await openWorkbookSession(callerBuf, { clock: CLOCK })
+    callerBuf.fill(0)
+    try {
+      session.apply([{ op: 'setCell', sheet: 'Iso', cell: 'A1', value: 8 }])
+      const saved = await session.save()
+      const savedCopy = saved.data.slice()
+      saved.data.fill(0)
+      expect((await readWorkbookRange(savedCopy, { sheet: 'Iso', range: 'A2', clock: CLOCK })).rows).toEqual([[24]])
+    } finally {
+      session.close()
+    }
+
+    // P1.9: recalculate: false accounts for merges, tables, spill, and resolves numeric numberFormat
+    const cachedWb = await createWorkbook({
+      clock: CLOCK,
+      sheets: [{
+        name: 'Cached',
+        cells: {
+          A1: { value: 12.5, numberFormat: 2 },
+          B1: { formula: 'SEQUENCE(3)' },
+        },
+        merges: ['D1:E5'],
+      }],
+    })
+    const inspectedNoCalc = await inspectWorkbook(cachedWb.data, { recalculate: false })
+    expect(inspectedNoCalc.sheets[0].usedRange).toBe('A1:E5')
+    const rangeNoCalc = await readWorkbookRange(cachedWb.data, { sheet: 'Cached', range: 'A1:B3', recalculate: false })
+    expect(rangeNoCalc.cells.find((c) => c.cell === 'A1')?.numberFormat).toBe('0.00')
+    expect(rangeNoCalc.cells.find((c) => c.cell === 'B1')?.spill).toBe('B1:B3')
+    expect(rangeNoCalc.cells.find((c) => c.cell === 'B2')).toMatchObject({ value: 2, spillOf: 'B1' })
+
+    // P1.10: TODAY() without explicit clock passes verifyWorkbookEdit cleanly
+    const todayBefore = await createWorkbook({
+      sheets: [{ name: 'Dates', cells: { A1: { formula: 'TODAY()' }, B1: { value: 1 } } }],
+    })
+    const todayAfter = await editWorkbook(todayBefore.data, [
+      { op: 'setCell', sheet: 'Dates', cell: 'B1', value: 2 },
+    ], { base: todayBefore.base })
+    const todayVerify = await verifyWorkbookEdit(todayBefore.data, todayAfter.data)
+    expect(todayVerify.ok).toBe(true)
+    expect(todayVerify.cachedMismatches).toEqual([])
+  })
+
+  it('validates nested options, keeps save() atomic with cryptoLimits, and covers P1.14/P1.15 fixes', async () => {
+    // P1.14: explicit cells style takes precedence over rows inline style
+    const styled = await createWorkbook({
+      clock: CLOCK,
+      styles: [{ font: { italic: true } }],
+      sheets: [{
+        name: 'Sty',
+        rows: [[{ value: 1, style: { font: { bold: true } } }]],
+        cells: { A1: { value: 2, style: 0 } },
+      }],
+    })
+    const styledCell = (await readWorkbookRange(styled.data, { sheet: 'Sty', range: 'A1', clock: CLOCK })).cells[0]
+    expect(styledCell.value).toBe(2)
+    expect(styledCell.style?.font?.italic).toBe(true)
+    expect(styledCell.style?.font?.bold).toBeUndefined()
+
+    // P1.11: nested option validation even on unencrypted books and recalculate: false
+    await expect(inspectWorkbook(styled.data, { recalculate: false, cryptoLimits: { nope: 1 } as never })).rejects.toBeInstanceOf(InputError)
+    await expect(inspectWorkbook(styled.data, { recalculate: false, clock: { now: 'not-iso', seed: 1 } })).rejects.toBeInstanceOf(InputError)
+    await expect(readWorkbookRange(styled.data, { recalculate: false, clock: { now: '2026-02-30T00:00:00Z', seed: 1 } })).rejects.toBeInstanceOf(InputError)
+    await expect(createWorkbook({ encryption: { keyBits: 512 as never } })).rejects.toBeInstanceOf(InputError)
+    await expect(editWorkbook(styled.data, [], { encryption: { hashAlgorithm: 'MD5' as never } })).rejects.toBeInstanceOf(InputError)
+
+    // P1.13: WorkbookSession.save() atomicity on failure (validation error or close during save) + cryptoLimits passthrough
+    const limSession = await openWorkbookSession(styled.data, { clock: CLOCK, cryptoLimits: { maxPackageBytes: 1024 * 1024, maxSpinCount: 5000 } })
+    try {
+      limSession.apply([{ op: 'setCell', sheet: 'Sty', cell: 'A2', value: 10 }])
+      const baseBeforeFailedSave = limSession.base
+      await expect(limSession.save({ savePassword: 'pw', encryption: FAST_CRYPTO, locale: 'xx-NOPE' })).rejects.toBeInstanceOf(InputError)
+      expect(limSession.base).toBe(baseBeforeFailedSave)
+      expect(limSession.encrypted).toBe(false)
+      expect(limSession.dirty).toBe(true)
+
+      const savedOk = await limSession.save({ savePassword: 'pw', encryption: FAST_CRYPTO })
+      expect(savedOk.encrypted).toBe(true)
+      expect(limSession.encrypted).toBe(true)
+      expect(limSession.dirty).toBe(false)
+      expect(limSession.inspect().encryption?.spinCount).toBe(FAST_CRYPTO.spinCount)
+
+      // Closing mid-save rejects with SESSION_CLOSED without mutating saved state
+      limSession.apply([{ op: 'setCell', sheet: 'Sty', cell: 'A3', value: 20 }])
+      const baseBeforeClose = limSession.base
+      const pendingSave = limSession.save({ encryption: FAST_CRYPTO })
+      limSession.close()
+      await expect(pendingSave).rejects.toMatchObject({ name: 'AgentError', code: 'SESSION_CLOSED' })
+      expect(limSession.base).toBe(baseBeforeClose)
+      expect(limSession.dirty).toBe(true)
+    } finally {
+      limSession.close()
+    }
+
+    // P1.15: setColumns/setRows fit validation + conflicts, empty cell ops validation, clear validation, cellCount, sorted changedCells
+    const opsWb = await createWorkbook({
+      clock: CLOCK,
+      sheets: [{ name: 'Ops', cells: { A1: { value: 1 }, A2: { value: null } } }],
+    })
+    expect((await inspectWorkbook(opsWb.data, { clock: CLOCK })).sheets[0].cellCount).toBe(1)
+
+    await expect(editWorkbook(opsWb.data, [{ op: 'setColumns', sheet: 'Ops', columns: 'A', fit: 'yes' as never }])).rejects.toBeInstanceOf(InputError)
+    await expect(editWorkbook(opsWb.data, [{ op: 'setColumns', sheet: 'Ops', columns: 'A', fit: true, width: 20 }])).rejects.toBeInstanceOf(InputError)
+    await expect(editWorkbook(opsWb.data, [{ op: 'setRows', sheet: 'Ops', rows: '1', fit: true, height: 20 }])).rejects.toBeInstanceOf(InputError)
+    await expect(editWorkbook(opsWb.data, [{ op: 'setCell', sheet: 'Missing', cell: 'A1' }])).rejects.toMatchObject({ name: 'AgentError', code: 'SHEET_NOT_FOUND' })
+    await expect(editWorkbook(opsWb.data, [{ op: 'setCell', sheet: 'Ops', cell: 'NOTACELL' }])).rejects.toBeInstanceOf(InputError)
+    await expect(editWorkbook(opsWb.data, [{ op: 'setRange', sheet: 'Missing', cell: 'A1', values: [] }])).rejects.toMatchObject({ name: 'AgentError', code: 'SHEET_NOT_FOUND' })
+    await expect(editWorkbook(opsWb.data, [{ op: 'setFrozenPanes', sheet: 'Ops', clear: true, rows: 0 }])).rejects.toBeInstanceOf(InputError)
+    await expect(editWorkbook(opsWb.data, [{ op: 'setAutoFilter', sheet: 'Ops', clear: true, range: 'bad' }])).rejects.toBeInstanceOf(InputError)
+
+    const fitAndOrder = await editWorkbook(opsWb.data, [
+      { op: 'setColumns', sheet: 'Ops', columns: 'A', fit: true, hidden: false },
+      { op: 'setRows', sheet: 'Ops', rows: '1', fit: true, hidden: false },
+      { op: 'setCell', sheet: 'Ops', cell: 'A10', value: 10 },
+      { op: 'setCell', sheet: 'Ops', cell: 'A2', value: 2 },
+      { op: 'setCell', sheet: 'Ops', cell: 'B1', value: 3 },
+    ], { clock: CLOCK })
+    expect(fitAndOrder.changedCells.map((c) => c.cell)).toEqual(['B1', 'A2', 'A10'])
+
+    // P1.15: visual metadata follows renameSheet/deleteSheet and undo/redo in WorkbookSession
+    const chartFixture = new Uint8Array(await readFile(new URL('./excel/keep/open/chart-values.xlsx', import.meta.url)))
+    const visualSession = await openWorkbookSession(chartFixture, { clock: CLOCK })
+    try {
+      const beforeInspect = visualSession.inspect()
+      const chartSheet = beforeInspect.sheets.find((s) => s.charts.length > 0)!
+      expect(chartSheet).toBeDefined()
+      const chartCount = chartSheet.charts.length
+
+      visualSession.apply([{ op: 'renameSheet', sheet: chartSheet.name, name: 'RenamedCharts' }])
+      expect(visualSession.inspect().sheets.find((s) => s.name === 'RenamedCharts')?.charts.length).toBe(chartCount)
+
+      visualSession.undo()
+      expect(visualSession.inspect().sheets.find((s) => s.name === chartSheet.name)?.charts.length).toBe(chartCount)
+
+      visualSession.apply([
+        { op: 'addSheet', name: 'Spare' },
+        { op: 'deleteSheet', sheet: chartSheet.name },
+        { op: 'addSheet', name: chartSheet.name },
+      ])
+      expect(visualSession.inspect().sheets.find((s) => s.name === chartSheet.name)?.charts).toEqual([])
+    } finally {
+      visualSession.close()
+    }
+  })
 })

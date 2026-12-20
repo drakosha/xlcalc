@@ -8634,8 +8634,8 @@ Options for [`verifyWorkbookEdit`](#xlcalcagent-verifyworkbookedit).
 interface VerifyWorkbookEditOptions extends WorkbookReadCommonOptions {
   /** Password for `before` (overrides `password`). */
   beforePassword?: string
-  /** Password for `after` (overrides `password`). */
-  afterPassword?: string
+  /** Password for `after` (overrides `password`; pass `null` when `after` is intentionally unencrypted). */
+  afterPassword?: string | null
   /** Expected SHA-256 hex digest of `before`. */
   expectedBeforeBase?: string
   /** Expected SHA-256 hex digest of `after`. */
@@ -9208,8 +9208,8 @@ type WorkbookPatchOp =
   | { op: 'deleteRows'; sheet: string; row: number; count?: number }
   | { op: 'insertColumns'; sheet: string; column: string; count?: number }
   | { op: 'deleteColumns'; sheet: string; column: string; count?: number }
-  | { op: 'setColumns'; sheet: string; columns: string; width?: number | null; hidden?: boolean | null; style?: number | null; numberFormat?: NumberFormat | null; fit?: true }
-  | { op: 'setRows'; sheet: string; rows: string; height?: number | null; hidden?: boolean | null; style?: number | null; numberFormat?: NumberFormat | null; fit?: true }
+  | { op: 'setColumns'; sheet: string; columns: string; width?: number | null; hidden?: boolean | null; style?: number | null; numberFormat?: NumberFormat | null; fit?: boolean }
+  | { op: 'setRows'; sheet: string; rows: string; height?: number | null; hidden?: boolean | null; style?: number | null; numberFormat?: NumberFormat | null; fit?: boolean }
   | { op: 'mergeCells'; sheet: string; range: string; across?: boolean; center?: boolean }
   | { op: 'unmergeCells'; sheet: string; range: string }
   | { op: 'setFrozenPanes'; sheet: string; rows?: number; columns?: number; clear?: boolean }

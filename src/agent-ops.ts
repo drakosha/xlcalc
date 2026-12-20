@@ -6,10 +6,12 @@ import type {
   AddressMove,
   CellEdit,
   CellFields,
+  CellInput,
   CellLink,
   CellNote,
   CellPatch,
   CellRef,
+  CellReplace,
   ClearKind,
   Color,
   ColumnInput,
@@ -34,6 +36,10 @@ import { cellAddress, parseCell, parseRange, rangeAddress } from './a1.js'
 import { caseKey } from './collate.js'
 import { InputError, what } from './input-error.js'
 import { array, checkBoolean, checkNumber, checkOneOf, checkString, isObject, object, onlyKeys, onlyOptions } from './input/basic.js'
+import { MAX_COLS, MAX_ROWS } from './model.js'
+import { renaming, rewriteFormula, sheetNames } from './structure/rewrite.js'
+import { tableAt, tablesOf, type Table } from './tables/model.js'
+import { rewriteTableRefs } from './tables/rewrite.js'
 import { CARRIER_PREFIX } from './xlsx/write/book.js'
 
 /** Structured error codes thrown by `xlcalc/agent`. */
@@ -136,8 +142,8 @@ export type WorkbookPatchOp =
   | { op: 'deleteRows'; sheet: string; row: number; count?: number }
   | { op: 'insertColumns'; sheet: string; column: string; count?: number }
   | { op: 'deleteColumns'; sheet: string; column: string; count?: number }
-  | { op: 'setColumns'; sheet: string; columns: string; width?: number | null; hidden?: boolean | null; style?: number | null; numberFormat?: NumberFormat | null; fit?: true }
-  | { op: 'setRows'; sheet: string; rows: string; height?: number | null; hidden?: boolean | null; style?: number | null; numberFormat?: NumberFormat | null; fit?: true }
+  | { op: 'setColumns'; sheet: string; columns: string; width?: number | null; hidden?: boolean | null; style?: number | null; numberFormat?: NumberFormat | null; fit?: boolean }
+  | { op: 'setRows'; sheet: string; rows: string; height?: number | null; hidden?: boolean | null; style?: number | null; numberFormat?: NumberFormat | null; fit?: boolean }
   | { op: 'mergeCells'; sheet: string; range: string; across?: boolean; center?: boolean }
   | { op: 'unmergeCells'; sheet: string; range: string }
   | { op: 'setFrozenPanes'; sheet: string; rows?: number; columns?: number; clear?: boolean }
@@ -257,13 +263,85 @@ const SCHEMA_DEFS: Record<string, Record<string, unknown>> = {
   },
   StylePatch: {
     type: 'object',
-    additionalProperties: true,
+    additionalProperties: false,
     properties: {
-      font: { type: ['object', 'null'] },
-      fill: { type: ['object', 'null'] },
-      border: { type: ['object', 'null'] },
-      alignment: { type: ['object', 'null'] },
-      protection: { type: ['object', 'null'] },
+      font: {
+        oneOf: [
+          {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              name: { type: ['string', 'null'] },
+              size: { type: ['number', 'null'], minimum: 1, maximum: 409 },
+              bold: { type: ['boolean', 'null'] },
+              italic: { type: ['boolean', 'null'] },
+              underline: { oneOf: [{ enum: ['single', 'double'] }, { type: 'null' }] },
+              strike: { type: ['boolean', 'null'] },
+              color: { oneOf: [{ $ref: '#/$defs/Color' }, { type: 'null' }] },
+            },
+          },
+          { type: 'null' },
+        ],
+      },
+      fill: {
+        oneOf: [
+          {
+            type: 'object',
+            required: ['color'],
+            additionalProperties: false,
+            properties: {
+              color: { $ref: '#/$defs/Color' },
+              pattern: { type: 'string' },
+              patternColor: { $ref: '#/$defs/Color' },
+            },
+          },
+          { type: 'null' },
+        ],
+      },
+      border: {
+        oneOf: [
+          {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              top: { type: ['object', 'null'] },
+              right: { type: ['object', 'null'] },
+              bottom: { type: ['object', 'null'] },
+              left: { type: ['object', 'null'] },
+            },
+          },
+          { type: 'null' },
+        ],
+      },
+      alignment: {
+        oneOf: [
+          {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              horizontal: { oneOf: [{ enum: ['general', 'left', 'center', 'right', 'fill', 'justify', 'centerContinuous', 'distributed'] }, { type: 'null' }] },
+              vertical: { oneOf: [{ enum: ['top', 'center', 'bottom', 'justify', 'distributed'] }, { type: 'null' }] },
+              wrap: { type: ['boolean', 'null'] },
+              indent: { type: ['integer', 'null'], minimum: 0, maximum: 250 },
+              rotation: { oneOf: [{ type: 'integer', minimum: -90, maximum: 90 }, { const: 'vertical' }, { type: 'null' }] },
+            },
+          },
+          { type: 'null' },
+        ],
+      },
+      protection: {
+        oneOf: [
+          {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              locked: { type: ['boolean', 'null'] },
+              hidden: { type: ['boolean', 'null'] },
+            },
+          },
+          { type: 'null' },
+        ],
+      },
     },
   },
   CellStyleInput: {
@@ -282,9 +360,10 @@ const SCHEMA_DEFS: Record<string, Record<string, unknown>> = {
   CellLink: {
     type: 'object',
     additionalProperties: false,
+    anyOf: [{ required: ['url'] }, { required: ['location'] }],
     properties: {
-      url: { type: 'string' },
-      location: { type: 'string' },
+      url: { type: 'string', minLength: 1 },
+      location: { type: 'string', minLength: 1 },
       tooltip: { type: 'string' },
     },
   },
@@ -578,7 +657,7 @@ const OP_SCHEMAS: Record<WorkbookPatchOpName, Record<string, unknown>> = {
       hidden: { type: ['boolean', 'null'] },
       style: { type: ['integer', 'null'], minimum: 0 },
       numberFormat: { oneOf: [{ $ref: '#/$defs/NumberFormat' }, { type: 'null' }] },
-      fit: { const: true },
+      fit: { type: 'boolean' },
     },
   },
   setRows: {
@@ -593,7 +672,7 @@ const OP_SCHEMAS: Record<WorkbookPatchOpName, Record<string, unknown>> = {
       hidden: { type: ['boolean', 'null'] },
       style: { type: ['integer', 'null'], minimum: 0 },
       numberFormat: { oneOf: [{ $ref: '#/$defs/NumberFormat' }, { type: 'null' }] },
-      fit: { const: true },
+      fit: { type: 'boolean' },
     },
   },
   mergeCells: {
@@ -625,8 +704,8 @@ const OP_SCHEMAS: Record<WorkbookPatchOpName, Record<string, unknown>> = {
     properties: {
       op: { const: 'setFrozenPanes' },
       sheet: { type: 'string', minLength: 1 },
-      rows: { type: 'integer', minimum: 1 },
-      columns: { type: 'integer', minimum: 1 },
+      rows: { type: 'integer', minimum: 1, maximum: MAX_ROWS - 1 },
+      columns: { type: 'integer', minimum: 1, maximum: MAX_COLS - 1 },
       clear: { type: 'boolean' },
     },
   },
@@ -802,9 +881,16 @@ export function getWorkbookPatchSchemaImpl(options?: WorkbookPatchSchemaOptions)
   }
 }
 
-/** Checks whether a defined name is an internal `xlsx/keep` carrier name. */
+const CARRIER_PREFIX_KEY = caseKey(CARRIER_PREFIX)
+
+/** Checks whether a defined name string uses the reserved internal `xlsx/keep` carrier prefix (case-insensitive). */
+export function hasCarrierPrefix(name: string): boolean {
+  return caseKey(name).startsWith(CARRIER_PREFIX_KEY)
+}
+
+/** Checks whether a defined name is an internal workbook-scoped `xlsx/keep` carrier name. */
 export function isCarrierName(n: NameInput): boolean {
-  return !!n.hidden && n.name.startsWith(CARRIER_PREFIX)
+  return !!n.hidden && n.scope === undefined && hasCarrierPrefix(n.name)
 }
 
 /** Validates and normalizes a cell patch item. */
@@ -886,11 +972,17 @@ export function matrixCellToPatch(
   throw new InputError(path, `expected a scalar, { date }, or cell object, got ${what(entry)}`)
 }
 
+/** Sheet rename/delete event recorded during batch execution to keep visual metadata in sync. */
+export type SheetVisualEvent =
+  | { kind: 'rename'; from: string; to: string }
+  | { kind: 'delete'; sheet: string }
+
 /** Summary of side effects collected during batch execution. */
 export interface ExecutionTrace {
   operationsApplied: number
   layoutChanged: string[]
   structureChanges: AddressMove[]
+  sheetEvents: SheetVisualEvent[]
 }
 
 /** Finds a sheet in the current session book by case-insensitive name, or throws `AgentError('SHEET_NOT_FOUND')`. */
@@ -908,6 +1000,7 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
   const ops = array(rawOperations, 'operations', 'an array of workbook patch operations')
   const layoutChanged = new Set<string>()
   const structureChanges: AddressMove[] = []
+  const sheetEvents: SheetVisualEvent[] = []
 
   const recordResult = (res: { layout?: string[]; moved?: AddressMove[] }) => {
     if (res.layout) for (const s of res.layout) layoutChanged.add(s)
@@ -940,6 +1033,10 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
         onlyKeys(raw, path, ['op', 'sheet', 'cell', 'value', 'formula', 'numberFormat', 'style', 'note', 'link'])
         const { op: _op, ...rest } = raw
         const item = checkCellPatchItem(rest, path)
+        requireSheet(session, item.sheet, i, opName)
+        if (!parseCell(item.cell)) {
+          throw new InputError(`${path}.cell`, `expected an A1 cell address, got ${JSON.stringify(item.cell)}`)
+        }
         const { edit, patch } = splitCellUpdate(item)
         if (edit) recordResult(session.setCells([edit]))
         if (patch) recordResult(session.patchCells([patch]))
@@ -953,6 +1050,10 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
         const patches: CellPatch[] = []
         for (let j = 0; j < list.length; j++) {
           const item = checkCellPatchItem(list[j], `${path}.edits[${j}]`)
+          requireSheet(session, item.sheet, i, opName)
+          if (!parseCell(item.cell)) {
+            throw new InputError(`${path}.edits[${j}].cell`, `expected an A1 cell address, got ${JSON.stringify(item.cell)}`)
+          }
           const split = splitCellUpdate(item)
           if (split.edit) edits.push(split.edit)
           if (split.patch) patches.push(split.patch)
@@ -965,6 +1066,7 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
       case 'setRange': {
         onlyKeys(raw, path, ['op', 'sheet', 'cell', 'values', 'interpretFormulas'])
         const sheet = checkString(raw.sheet, `${path}.sheet`)
+        requireSheet(session, sheet, i, opName)
         const startText = checkString(raw.cell, `${path}.cell`)
         const start = parseCell(startText)
         if (!start) throw new InputError(`${path}.cell`, `expected an A1 cell address, got ${JSON.stringify(startText)}`)
@@ -990,6 +1092,7 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
       case 'clearRange': {
         onlyKeys(raw, path, ['op', 'sheet', 'range', 'what'])
         const sheet = checkString(raw.sheet, `${path}.sheet`)
+        requireSheet(session, sheet, i, opName)
         const range = checkString(raw.range, `${path}.range`)
         const whatKind = raw.what === undefined ? 'contents' : (checkOneOf(raw.what, `${path}.what`, ['contents', 'formats', 'all']), raw.what as ClearKind)
         recordResult(session.clearCells([{ sheet, range }], whatKind))
@@ -999,6 +1102,7 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
       case 'formatRange': {
         onlyKeys(raw, path, ['op', 'sheet', 'range', 'style', 'numberFormat', 'note', 'link'])
         const sheet = checkString(raw.sheet, `${path}.sheet`)
+        requireSheet(session, sheet, i, opName)
         const range = checkString(raw.range, `${path}.range`)
         const set: PatchFields = {}
         if (raw.style !== undefined) set.style = raw.style as PatchFields['style']
@@ -1017,10 +1121,14 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
         onlyKeys(to, `${path}.to`, ['sheet', 'range'])
         if (raw.transpose !== undefined) checkBoolean(raw.transpose, `${path}.transpose`)
         if (raw.skipBlanks !== undefined) checkBoolean(raw.skipBlanks, `${path}.skipBlanks`)
+        const fromSheet = checkString(from.sheet, `${path}.from.sheet`)
+        const toSheet = checkString(to.sheet, `${path}.to.sheet`)
+        requireSheet(session, fromSheet, i, opName)
+        requireSheet(session, toSheet, i, opName)
         runStructure(i, opName, {
           op: 'copyRange',
-          from: { sheet: checkString(from.sheet, `${path}.from.sheet`), range: checkString(from.range, `${path}.from.range`) },
-          to: { sheet: checkString(to.sheet, `${path}.to.sheet`), range: checkString(to.range, `${path}.to.range`) },
+          from: { sheet: fromSheet, range: checkString(from.range, `${path}.from.range`) },
+          to: { sheet: toSheet, range: checkString(to.range, `${path}.to.range`) },
           ...(raw.paste !== undefined ? { paste: raw.paste as PasteKind } : {}),
           ...(raw.transpose !== undefined ? { transpose: raw.transpose as boolean } : {}),
           ...(raw.skipBlanks !== undefined ? { skipBlanks: raw.skipBlanks as boolean } : {}),
@@ -1034,10 +1142,14 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
         onlyKeys(from, `${path}.from`, ['sheet', 'range'])
         const to = object(raw.to, `${path}.to`, 'a { sheet, cell } object')
         onlyKeys(to, `${path}.to`, ['sheet', 'cell'])
+        const fromSheet = checkString(from.sheet, `${path}.from.sheet`)
+        const toSheet = checkString(to.sheet, `${path}.to.sheet`)
+        requireSheet(session, fromSheet, i, opName)
+        requireSheet(session, toSheet, i, opName)
         runStructure(i, opName, {
           op: 'moveRange',
-          from: { sheet: checkString(from.sheet, `${path}.from.sheet`), range: checkString(from.range, `${path}.from.range`) },
-          to: { sheet: checkString(to.sheet, `${path}.to.sheet`), cell: checkString(to.cell, `${path}.to.cell`) },
+          from: { sheet: fromSheet, range: checkString(from.range, `${path}.from.range`) },
+          to: { sheet: toSheet, cell: checkString(to.cell, `${path}.to.cell`) },
         })
         break
       }
@@ -1045,6 +1157,7 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
       case 'fillRange': {
         onlyKeys(raw, path, ['op', 'sheet', 'range', 'to', 'type'])
         const sheet = checkString(raw.sheet, `${path}.sheet`)
+        requireSheet(session, sheet, i, opName)
         const range = checkString(raw.range, `${path}.range`)
         const to = checkString(raw.to, `${path}.to`)
         if (raw.type !== undefined) checkOneOf(raw.type, `${path}.type`, ['default', 'series', 'copy'])
@@ -1061,6 +1174,7 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
       case 'replaceText': {
         onlyKeys(raw, path, ['op', 'sheet', 'range', 'query', 'replacement', 'caseSensitive', 'wholeCell', 'wildcards'])
         const sheet = checkString(raw.sheet, `${path}.sheet`)
+        requireSheet(session, sheet, i, opName)
         const query = checkString(raw.query, `${path}.query`)
         const replacement = checkString(raw.replacement, `${path}.replacement`)
         let targetRange: string
@@ -1088,6 +1202,7 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
         onlyKeys(raw, path, ['op', 'name', 'before'])
         const name = checkString(raw.name, `${path}.name`)
         const before = raw.before === undefined ? undefined : checkString(raw.before, `${path}.before`)
+        if (before !== undefined) requireSheet(session, before, i, opName)
         runStructure(i, opName, { op: 'insertSheet', name, ...(before !== undefined ? { before } : {}) })
         break
       }
@@ -1095,15 +1210,19 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
       case 'renameSheet': {
         onlyKeys(raw, path, ['op', 'sheet', 'name'])
         const sheet = checkString(raw.sheet, `${path}.sheet`)
+        requireSheet(session, sheet, i, opName)
         const name = checkString(raw.name, `${path}.name`)
         runStructure(i, opName, { op: 'renameSheet', sheet, name })
+        sheetEvents.push({ kind: 'rename', from: sheet, to: name })
         break
       }
 
       case 'deleteSheet': {
         onlyKeys(raw, path, ['op', 'sheet'])
         const sheet = checkString(raw.sheet, `${path}.sheet`)
+        requireSheet(session, sheet, i, opName)
         runStructure(i, opName, { op: 'deleteSheet', sheet })
+        sheetEvents.push({ kind: 'delete', sheet })
         break
       }
 
@@ -1113,43 +1232,159 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
         const dstName = checkString(raw.name, `${path}.name`)
         const before = raw.before === undefined ? undefined : checkString(raw.before, `${path}.before`)
         const srcSheet = requireSheet(session, srcName, i, opName)
+        if (before !== undefined) requireSheet(session, before, i, opName)
+        const bookBefore = session.getBook()
+        const srcSheetIdx = bookBefore.sheets.findIndex((s) => caseKey(s.name) === caseKey(srcSheet.name))
         const srcCopy = cloneJson(srcSheet)
-        const extent = session.getUsedRange(srcCopy.name)
-        runStructure(i, opName, { op: 'insertSheet', name: dstName, ...(before !== undefined ? { before } : {}) })
-        if (extent.rows > 0 && extent.columns > 0) {
-          const area = rangeAddress({ top: 1, left: 1, bottom: extent.rows, right: extent.columns })
-          runStructure(i, opName, {
-            op: 'copyRange',
-            from: { sheet: srcCopy.name, range: area },
-            to: { sheet: dstName, range: area },
-            paste: 'all',
-            withMeta: true,
+
+        // Allocate unique workbook-wide table names before inserting the sheet or rewriting formulas.
+        const tableRenames = new Map<string, string>()
+        const clonedTables: TableInput[] = []
+        if (srcCopy.tables && srcCopy.tables.length > 0) {
+          const taken = new Set<string>()
+          for (const n of bookBefore.names ?? []) taken.add(caseKey(n.name))
+          for (const s of bookBefore.sheets) {
+            for (const t of s.tables ?? []) taken.add(caseKey(t.name))
+          }
+          for (const t of srcCopy.tables) {
+            let suffix = 2
+            let candidate = `${t.name}_${suffix}`
+            while (taken.has(caseKey(candidate))) {
+              suffix++
+              candidate = `${t.name}_${suffix}`
+            }
+            if (candidate.length > 255) {
+              const tail = `_${suffix}`
+              candidate = `${t.name.slice(0, 255 - tail.length)}${tail}`
+              while (taken.has(caseKey(candidate))) {
+                suffix++
+                const nextTail = `_${suffix}`
+                candidate = `${t.name.slice(0, 255 - nextTail.length)}${nextTail}`
+              }
+            }
+            taken.add(caseKey(candidate))
+            tableRenames.set(caseKey(t.name), candidate)
+            clonedTables.push({ ...t, name: candidate })
+          }
+        }
+        const tablesModel = tableRenames.size > 0 ? tablesOf(bookBefore) : undefined
+        const rewriteCopiedTables = (formula: string, at: { s: number; r: number } | null, enclosing?: Table): string => {
+          if (!tablesModel || tableRenames.size === 0) return formula
+          return rewriteTableRefs(formula, tablesModel, enclosing, at, (t) => {
+            const renamed = tableRenames.get(caseKey(t.name))
+            return renamed ? { table: renamed } : undefined
           })
         }
-        const layoutEdits: LayoutEdit[] = []
+
+        runStructure(i, opName, { op: 'insertSheet', name: dstName, ...(before !== undefined ? { before } : {}) })
+
+        // Apply looks, then columns and rows layout before cells so row/column styles and hidden rows stay intact.
+        if (srcCopy.looks && srcCopy.looks.length > 0) {
+          const lookPatches: CellPatch[] = []
+          for (const look of srcCopy.looks) {
+            const set: PatchFields = {}
+            if (look.style !== undefined) set.style = look.style
+            if (look.numberFormat !== undefined) set.numberFormat = look.numberFormat
+            if (Object.keys(set).length > 0) {
+              lookPatches.push({ sheet: dstName, range: look.range, set })
+            }
+          }
+          if (lookPatches.length > 0) recordResult(session.patchCells(lookPatches))
+        }
+
+        const earlyLayout: LayoutEdit[] = []
         if (srcCopy.columns) {
           for (const [span, col] of Object.entries(srcCopy.columns)) {
-            layoutEdits.push({ sheet: dstName, columns: span, set: col as LinePatch<ColumnInput> })
+            earlyLayout.push({ sheet: dstName, columns: span, set: col as LinePatch<ColumnInput> })
           }
         }
         if (srcCopy.rows) {
           for (const [span, row] of Object.entries(srcCopy.rows)) {
-            layoutEdits.push({ sheet: dstName, rows: span, set: row as LinePatch<RowInput> })
+            earlyLayout.push({ sheet: dstName, rows: span, set: row as LinePatch<RowInput> })
           }
         }
-        if (srcCopy.frozen) layoutEdits.push({ sheet: dstName, frozen: srcCopy.frozen })
-        if (srcCopy.tabColor) layoutEdits.push({ sheet: dstName, tabColor: srcCopy.tabColor })
-        if (srcCopy.outline) layoutEdits.push({ sheet: dstName, outline: srcCopy.outline })
-        if (srcCopy.print) layoutEdits.push({ sheet: dstName, print: srcCopy.print })
-        if (srcCopy.autoFilter) layoutEdits.push({ sheet: dstName, autoFilter: srcCopy.autoFilter })
-        if (layoutEdits.length) recordResult(session.setLayout(layoutEdits))
+        if (earlyLayout.length) recordResult(session.setLayout(earlyLayout))
+
+        const cellReplaces: CellReplace[] = []
+        for (const [addr, cell] of Object.entries(srcCopy.cells)) {
+          const { held: _held, ...cellCopy } = cell
+          if (cellCopy.formula !== undefined && tablesModel) {
+            const pos = parseCell(addr)
+            const r = pos ? pos.row - 1 : 0
+            const c = pos ? pos.col - 1 : 0
+            const enclosing = tableAt(tablesModel, srcSheetIdx, r, c)
+            cellCopy.formula = rewriteCopiedTables(cellCopy.formula, { s: srcSheetIdx, r }, enclosing)
+          }
+          if (Object.keys(cellCopy).length > 0) {
+            cellReplaces.push({ sheet: dstName, cell: addr, input: cellCopy as CellInput })
+          }
+        }
+        if (cellReplaces.length) recordResult(session.replaceCells(cellReplaces))
+
+        for (const t of clonedTables) {
+          const tableCopy: TableInput = {
+            ...t,
+            columns: t.columns.map((col) =>
+              col.formula !== undefined
+                ? { ...col, formula: rewriteCopiedTables(col.formula, { s: srcSheetIdx, r: 0 }) }
+                : col,
+            ),
+          }
+          runStructure(i, opName, { op: 'addTable', sheet: dstName, table: tableCopy })
+        }
+
+        const lateLayout: LayoutEdit[] = []
+        if (srcCopy.merges && srcCopy.merges.length > 0) lateLayout.push({ sheet: dstName, merges: srcCopy.merges })
+        if (srcCopy.autoFilter) lateLayout.push({ sheet: dstName, autoFilter: srcCopy.autoFilter })
+        if (srcCopy.filtered) lateLayout.push({ sheet: dstName, filtered: true })
+        if (srcCopy.sort) lateLayout.push({ sheet: dstName, sort: srcCopy.sort })
+        if (srcCopy.frozen) lateLayout.push({ sheet: dstName, frozen: srcCopy.frozen })
+        if (srcCopy.tabColor) lateLayout.push({ sheet: dstName, tabColor: srcCopy.tabColor })
+        if (srcCopy.outline) lateLayout.push({ sheet: dstName, outline: srcCopy.outline })
+        if (srcCopy.print) lateLayout.push({ sheet: dstName, print: srcCopy.print })
+        if (srcCopy.protection) lateLayout.push({ sheet: dstName, protection: srcCopy.protection })
+        if (srcCopy.validations && srcCopy.validations.length > 0) lateLayout.push({ sheet: dstName, validations: srcCopy.validations })
+        if (srcCopy.conditionalFormats && srcCopy.conditionalFormats.length > 0) lateLayout.push({ sheet: dstName, conditionalFormats: srcCopy.conditionalFormats })
+        if (lateLayout.length) recordResult(session.setLayout(lateLayout))
+
+        // Copy sheet-scoped defined names (excluding internal keep carriers) to the new sheet.
+        const srcKey = caseKey(srcCopy.name)
+        const scopedNames = (bookBefore.names ?? []).filter(
+          (n) => !isCarrierName(n) && n.scope !== undefined && caseKey(n.scope) === srcKey,
+        )
+        if (scopedNames.length > 0) {
+          const currentBook = session.getBook()
+          const currentSheets = sheetNames(currentBook)
+          const renameMap = new Map([[srcKey, dstName]])
+          const copiedNames: NameInput[] = scopedNames.map((n) => {
+            let ref = rewriteFormula(n.ref, null, null, renaming(renameMap), currentSheets)
+            ref = rewriteCopiedTables(ref, null)
+            return {
+              name: n.name,
+              ref,
+              scope: dstName,
+              ...(n.hidden ? { hidden: true } : {}),
+            }
+          })
+          recordResult(session.setNames([...(currentBook.names ?? []), ...copiedNames]))
+        }
+
+        if (srcCopy.hidden) {
+          runStructure(i, opName, {
+            op: 'hideSheet',
+            sheet: dstName,
+            ...(srcCopy.hidden === 'very' ? { very: true } : {}),
+          })
+        }
         break
       }
 
       case 'moveSheet': {
         onlyKeys(raw, path, ['op', 'sheet', 'before'])
         const sheet = checkString(raw.sheet, `${path}.sheet`)
+        requireSheet(session, sheet, i, opName)
         const before = raw.before === undefined ? undefined : checkString(raw.before, `${path}.before`)
+        if (before !== undefined) requireSheet(session, before, i, opName)
         runStructure(i, opName, { op: 'moveSheet', sheet, ...(before !== undefined ? { before } : {}) })
         break
       }
@@ -1157,6 +1392,7 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
       case 'hideSheet': {
         onlyKeys(raw, path, ['op', 'sheet', 'very'])
         const sheet = checkString(raw.sheet, `${path}.sheet`)
+        requireSheet(session, sheet, i, opName)
         if (raw.very !== undefined) checkBoolean(raw.very, `${path}.very`)
         runStructure(i, opName, { op: 'hideSheet', sheet, ...(raw.very !== undefined ? { very: raw.very as boolean } : {}) })
         break
@@ -1165,6 +1401,7 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
       case 'unhideSheet': {
         onlyKeys(raw, path, ['op', 'sheet'])
         const sheet = checkString(raw.sheet, `${path}.sheet`)
+        requireSheet(session, sheet, i, opName)
         runStructure(i, opName, { op: 'unhideSheet', sheet })
         break
       }
@@ -1172,6 +1409,7 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
       case 'insertRows': {
         onlyKeys(raw, path, ['op', 'sheet', 'row', 'count'])
         const sheet = checkString(raw.sheet, `${path}.sheet`)
+        requireSheet(session, sheet, i, opName)
         checkNumber(raw.row, `${path}.row`, 1, Number.MAX_SAFE_INTEGER, true)
         if (raw.count !== undefined) checkNumber(raw.count, `${path}.count`, 1, Number.MAX_SAFE_INTEGER, true)
         runStructure(i, opName, { op: 'insertRows', sheet, row: raw.row as number, ...(raw.count !== undefined ? { count: raw.count as number } : {}) })
@@ -1181,6 +1419,7 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
       case 'deleteRows': {
         onlyKeys(raw, path, ['op', 'sheet', 'row', 'count'])
         const sheet = checkString(raw.sheet, `${path}.sheet`)
+        requireSheet(session, sheet, i, opName)
         checkNumber(raw.row, `${path}.row`, 1, Number.MAX_SAFE_INTEGER, true)
         if (raw.count !== undefined) checkNumber(raw.count, `${path}.count`, 1, Number.MAX_SAFE_INTEGER, true)
         runStructure(i, opName, { op: 'deleteRows', sheet, row: raw.row as number, ...(raw.count !== undefined ? { count: raw.count as number } : {}) })
@@ -1190,6 +1429,7 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
       case 'insertColumns': {
         onlyKeys(raw, path, ['op', 'sheet', 'column', 'count'])
         const sheet = checkString(raw.sheet, `${path}.sheet`)
+        requireSheet(session, sheet, i, opName)
         const column = checkString(raw.column, `${path}.column`)
         if (raw.count !== undefined) checkNumber(raw.count, `${path}.count`, 1, Number.MAX_SAFE_INTEGER, true)
         runStructure(i, opName, { op: 'insertColumns', sheet, column, ...(raw.count !== undefined ? { count: raw.count as number } : {}) })
@@ -1199,6 +1439,7 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
       case 'deleteColumns': {
         onlyKeys(raw, path, ['op', 'sheet', 'column', 'count'])
         const sheet = checkString(raw.sheet, `${path}.sheet`)
+        requireSheet(session, sheet, i, opName)
         const column = checkString(raw.column, `${path}.column`)
         if (raw.count !== undefined) checkNumber(raw.count, `${path}.count`, 1, Number.MAX_SAFE_INTEGER, true)
         runStructure(i, opName, { op: 'deleteColumns', sheet, column, ...(raw.count !== undefined ? { count: raw.count as number } : {}) })
@@ -1208,8 +1449,18 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
       case 'setColumns': {
         onlyKeys(raw, path, ['op', 'sheet', 'columns', 'width', 'hidden', 'style', 'numberFormat', 'fit'])
         const sheet = checkString(raw.sheet, `${path}.sheet`)
+        requireSheet(session, sheet, i, opName)
         const columns = checkString(raw.columns, `${path}.columns`)
+        if (raw.fit !== undefined) checkBoolean(raw.fit, `${path}.fit`)
         if (raw.fit === true) {
+          if (raw.width !== undefined) {
+            throw new InputError(`${path}.width`, 'cannot combine width with fit: true')
+          }
+          const set: LinePatch<ColumnInput> = {}
+          if (raw.hidden !== undefined) set.hidden = raw.hidden as boolean | null
+          if (raw.style !== undefined) set.style = raw.style as number | null
+          if (raw.numberFormat !== undefined) set.numberFormat = raw.numberFormat as NumberFormat | null
+          if (Object.keys(set).length > 0) recordResult(session.setLayout([{ sheet, columns, set }]))
           recordResult(session.setLayout([{ sheet, columns, fit: true }]))
         } else {
           const set: LinePatch<ColumnInput> = {}
@@ -1225,8 +1476,18 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
       case 'setRows': {
         onlyKeys(raw, path, ['op', 'sheet', 'rows', 'height', 'hidden', 'style', 'numberFormat', 'fit'])
         const sheet = checkString(raw.sheet, `${path}.sheet`)
+        requireSheet(session, sheet, i, opName)
         const rows = checkString(raw.rows, `${path}.rows`)
+        if (raw.fit !== undefined) checkBoolean(raw.fit, `${path}.fit`)
         if (raw.fit === true) {
+          if (raw.height !== undefined) {
+            throw new InputError(`${path}.height`, 'cannot combine height with fit: true')
+          }
+          const set: LinePatch<RowInput> = {}
+          if (raw.hidden !== undefined) set.hidden = raw.hidden as boolean | null
+          if (raw.style !== undefined) set.style = raw.style as number | null
+          if (raw.numberFormat !== undefined) set.numberFormat = raw.numberFormat as NumberFormat | null
+          if (Object.keys(set).length > 0) recordResult(session.setLayout([{ sheet, rows, set }]))
           recordResult(session.setLayout([{ sheet, rows, fit: true }]))
         } else {
           const set: LinePatch<RowInput> = {}
@@ -1242,6 +1503,7 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
       case 'mergeCells': {
         onlyKeys(raw, path, ['op', 'sheet', 'range', 'across', 'center'])
         const sheet = checkString(raw.sheet, `${path}.sheet`)
+        requireSheet(session, sheet, i, opName)
         const range = checkString(raw.range, `${path}.range`)
         if (raw.across !== undefined) checkBoolean(raw.across, `${path}.across`)
         if (raw.center !== undefined) checkBoolean(raw.center, `${path}.center`)
@@ -1258,6 +1520,7 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
       case 'unmergeCells': {
         onlyKeys(raw, path, ['op', 'sheet', 'range'])
         const sheet = checkString(raw.sheet, `${path}.sheet`)
+        requireSheet(session, sheet, i, opName)
         const range = checkString(raw.range, `${path}.range`)
         runStructure(i, opName, { op: 'unmergeCells', sheet, range })
         break
@@ -1266,19 +1529,16 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
       case 'setFrozenPanes': {
         onlyKeys(raw, path, ['op', 'sheet', 'rows', 'columns', 'clear'])
         const sheet = checkString(raw.sheet, `${path}.sheet`)
+        requireSheet(session, sheet, i, opName)
         if (raw.clear !== undefined) checkBoolean(raw.clear, `${path}.clear`)
+        if (raw.rows !== undefined) checkNumber(raw.rows, `${path}.rows`, 1, MAX_ROWS - 1, true)
+        if (raw.columns !== undefined) checkNumber(raw.columns, `${path}.columns`, 1, MAX_COLS - 1, true)
         if (raw.clear) {
           recordResult(session.setLayout([{ sheet, frozen: null }]))
         } else {
           const frozen: { rows?: number; columns?: number } = {}
-          if (raw.rows !== undefined) {
-            checkNumber(raw.rows, `${path}.rows`, 1, Number.MAX_SAFE_INTEGER, true)
-            frozen.rows = raw.rows as number
-          }
-          if (raw.columns !== undefined) {
-            checkNumber(raw.columns, `${path}.columns`, 1, Number.MAX_SAFE_INTEGER, true)
-            frozen.columns = raw.columns as number
-          }
+          if (raw.rows !== undefined) frozen.rows = raw.rows as number
+          if (raw.columns !== undefined) frozen.columns = raw.columns as number
           recordResult(session.setLayout([{ sheet, frozen }]))
         }
         break
@@ -1287,12 +1547,16 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
       case 'setAutoFilter': {
         onlyKeys(raw, path, ['op', 'sheet', 'range', 'clear'])
         const sheet = checkString(raw.sheet, `${path}.sheet`)
+        requireSheet(session, sheet, i, opName)
         if (raw.clear !== undefined) checkBoolean(raw.clear, `${path}.clear`)
+        if (raw.range !== undefined) {
+          const rangeText = checkString(raw.range, `${path}.range`)
+          if (!parseRange(rangeText)) throw new InputError(`${path}.range`, `expected an A1 range, got ${JSON.stringify(rangeText)}`)
+        }
         if (raw.clear) {
           recordResult(session.setLayout([{ sheet, autoFilter: null, showRows: true }]))
         } else {
           const range = checkString(raw.range, `${path}.range`)
-          if (!parseRange(range)) throw new InputError(`${path}.range`, `expected an A1 range, got ${JSON.stringify(range)}`)
           recordResult(session.setLayout([{ sheet, autoFilter: { range } }]))
         }
         break
@@ -1301,6 +1565,7 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
       case 'sortRange': {
         onlyKeys(raw, path, ['op', 'sheet', 'sort'])
         const sheet = checkString(raw.sheet, `${path}.sheet`)
+        requireSheet(session, sheet, i, opName)
         const sort = object(raw.sort, `${path}.sort`, 'a FilterSort object') as unknown as FilterSort
         runStructure(i, opName, { op: 'sortRange', sheet, sort })
         break
@@ -1309,6 +1574,7 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
       case 'setSheetTabColor': {
         onlyKeys(raw, path, ['op', 'sheet', 'color'])
         const sheet = checkString(raw.sheet, `${path}.sheet`)
+        requireSheet(session, sheet, i, opName)
         if (raw.color !== null) checkString(raw.color, `${path}.color`)
         recordResult(session.setLayout([{ sheet, tabColor: raw.color as Color | null }]))
         break
@@ -1317,6 +1583,7 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
       case 'addTable': {
         onlyKeys(raw, path, ['op', 'sheet', 'table'])
         const sheet = checkString(raw.sheet, `${path}.sheet`)
+        requireSheet(session, sheet, i, opName)
         const table = object(raw.table, `${path}.table`, 'a TableInput object') as unknown as TableInput
         runStructure(i, opName, { op: 'addTable', sheet, table })
         break
@@ -1349,8 +1616,9 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
         const name = checkString(raw.name, `${path}.name`)
         const ref = checkString(raw.ref, `${path}.ref`)
         const scope = raw.scope === undefined ? undefined : checkString(raw.scope, `${path}.scope`)
+        if (scope !== undefined) requireSheet(session, scope, i, opName)
         if (raw.hidden !== undefined) checkBoolean(raw.hidden, `${path}.hidden`)
-        if (name.startsWith(CARRIER_PREFIX)) {
+        if (hasCarrierPrefix(name)) {
           throw new InputError(`${path}.name`, `reserved internal prefix ${JSON.stringify(CARRIER_PREFIX)}`)
         }
         const existing = session.getBook().names ?? []
@@ -1373,6 +1641,10 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
         onlyKeys(raw, path, ['op', 'name', 'scope'])
         const name = checkString(raw.name, `${path}.name`)
         const scope = raw.scope === undefined ? undefined : checkString(raw.scope, `${path}.scope`)
+        if (scope !== undefined) requireSheet(session, scope, i, opName)
+        if (scope === undefined && hasCarrierPrefix(name)) {
+          throw new InputError(`${path}.name`, `reserved internal prefix ${JSON.stringify(CARRIER_PREFIX)}`)
+        }
         const existing = session.getBook().names ?? []
         const key = caseKey(name)
         const scopeKey = scope === undefined ? '' : caseKey(scope)
@@ -1398,6 +1670,7 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
       case 'setValidations': {
         onlyKeys(raw, path, ['op', 'sheet', 'validations'])
         const sheet = checkString(raw.sheet, `${path}.sheet`)
+        requireSheet(session, sheet, i, opName)
         const validations = array(raw.validations, `${path}.validations`, 'an array of DataValidation rules') as DataValidation[]
         recordResult(session.setLayout([{ sheet, validations }]))
         break
@@ -1406,6 +1679,7 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
       case 'setConditionalFormats': {
         onlyKeys(raw, path, ['op', 'sheet', 'conditionalFormats'])
         const sheet = checkString(raw.sheet, `${path}.sheet`)
+        requireSheet(session, sheet, i, opName)
         const conditionalFormats = array(raw.conditionalFormats, `${path}.conditionalFormats`, 'an array of ConditionalFormat rules') as ConditionalFormat[]
         recordResult(session.setLayout([{ sheet, conditionalFormats }]))
         break
@@ -1417,5 +1691,6 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
     operationsApplied: ops.length,
     layoutChanged: [...layoutChanged],
     structureChanges,
+    sheetEvents,
   }
 }
