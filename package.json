@@ -98,6 +98,10 @@
       "types": "./dist/xlsx-keep.d.ts",
       "default": "./dist/xlsx-keep.js"
     },
+    "./agent": {
+      "types": "./dist/agent.d.ts",
+      "default": "./dist/agent.js"
+    },
     "./xls": {
       "types": "./dist/xls.d.ts",
       "default": "./dist/xls.js"
