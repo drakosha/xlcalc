@@ -33,7 +33,7 @@ import { cellAddress, parseCell, parseRange, rangeAddress } from './a1.js'
 import { caseKey } from './collate.js'
 import type { DateSystem } from './dates.js'
 import { currentClock } from './env.js'
-import { compute, createSession, sameValue } from './index.js'
+import { compute, createSession, sameValue, colLetters, type CellReadField, type RangeRef, type ReadCell } from './index.js'
 import { checkClock } from './input.js'
 import { InputError } from './input-error.js'
 import { array, checkBoolean, checkNumber, checkOneOf, checkString, isObject, object, onlyKeys, onlyOptions } from './input/basic.js'
@@ -546,6 +546,112 @@ export interface WorkbookEditVerification {
   issues: XlsxIssue[]
 }
 
+/** Query and pagination options for `searchWorkbook`. */
+export interface SearchWorkbookQuery {
+  /** Text or wildcard pattern to search for. */
+  query: string
+  /** Sheet to restrict the search to. Ignored when `ranges` is given. */
+  sheet?: string
+  /** Range within `sheet` to search. Defaults to the sheet's used range. */
+  range?: string
+  /** Explicit ranges to search across one or more sheets. */
+  ranges?: RangeRef[]
+  /** What cell representation to search (`text`, `edit`, `formula`, or `value`). */
+  in?: 'text' | 'edit' | 'formula' | 'value'
+  /** Case-sensitive matching. */
+  caseSensitive?: boolean
+  /** Interpret Excel `*`, `?`, `~` wildcards. */
+  wildcards?: boolean
+  /** Match entire cell contents only. */
+  wholeCell?: boolean
+  /** Traverse cells column by column instead of row by row. */
+  byColumns?: boolean
+  /** Skip cells in hidden rows and columns. */
+  skipHidden?: boolean
+  /** Maximum number of matches to return (default 1000, max 10000). */
+  maxCells?: number
+  /** Continuation cursor from a previous page. */
+  cursor?: string
+  /** When true, count all matching cells even past `maxCells`. */
+  count?: boolean
+  /** Fields to include for each matching cell. */
+  fields?: CellReadField[]
+  /** Specific 1-based row numbers to include, ascending. */
+  rows?: number[]
+}
+
+/** Result of searching cells in a workbook. */
+export interface WorkbookSearchResult {
+  /** SHA-256 hex digest of the input bytes. */
+  base: string
+  /** Ranges searched. */
+  ranges: RangeRef[]
+  /** Session revision (always `0` for stateless searches). */
+  revision: number
+  /** Clock used for the calculation. */
+  clock: Clock
+  /** Whether more matches remain beyond this page. */
+  truncated: boolean
+  /** Continuation cursor when `truncated` is true. */
+  cursor?: string
+  /** Total matching cells when `count` was requested. */
+  total?: number
+  /** Matching cells in Find order. */
+  cells: ReadCell[]
+}
+
+const QUERY_KEYS = ['query', 'sheet', 'range', 'ranges', 'in', 'caseSensitive', 'wildcards', 'wholeCell', 'byColumns', 'skipHidden', 'maxCells', 'cursor', 'count', 'fields', 'rows'] as const
+
+function usedRangeString(session: Session, sheetName: string): string | null {
+  const extent = session.getUsedRange(sheetName)
+  if (extent.rows === 0 || extent.columns === 0) return null
+  return `A1:${colLetters(extent.columns)}${extent.rows}`
+}
+
+function searchInSession(
+  base: string,
+  session: Session,
+  query: SearchWorkbookQuery,
+  revision?: number,
+): WorkbookSearchResult {
+  const q = object(query, 'query', '{ query, ... }')
+  onlyOptions(q, 'query', QUERY_KEYS)
+  const text = checkString(q.query, 'query.query')
+  if (q.sheet !== undefined) checkString(q.sheet, 'query.sheet')
+  if (q.range !== undefined) checkString(q.range, 'query.range')
+  if (q.range !== undefined && q.sheet === undefined) throw new InputError('query.range', 'a range requires a sheet')
+  const ranges: RangeRef[] = q.ranges !== undefined
+    ? (q.ranges as RangeRef[])
+    : q.sheet !== undefined
+      ? [{ sheet: q.sheet as string, range: (q.range as string | undefined) ?? usedRangeString(session, q.sheet as string) ?? 'A1:A1' }]
+      : session.getBook().sheets.map((s) => ({ sheet: s.name, range: usedRangeString(session, s.name) ?? 'A1:A1' }))
+
+  const opts = {
+    ...(q.in !== undefined ? { in: q.in as SearchWorkbookQuery['in'] } : {}),
+    ...(q.caseSensitive !== undefined ? { caseSensitive: q.caseSensitive as boolean } : {}),
+    ...(q.wildcards !== undefined ? { wildcards: q.wildcards as boolean } : {}),
+    ...(q.wholeCell !== undefined ? { wholeCell: q.wholeCell as boolean } : {}),
+    ...(q.byColumns !== undefined ? { byColumns: q.byColumns as boolean } : {}),
+    ...(q.skipHidden !== undefined ? { skipHidden: q.skipHidden as boolean } : {}),
+    ...(q.maxCells !== undefined ? { maxCells: q.maxCells as number } : {}),
+    ...(q.cursor !== undefined ? { cursor: q.cursor as string } : {}),
+    ...(q.count !== undefined ? { count: q.count as boolean } : {}),
+    ...(q.fields !== undefined ? { fields: q.fields as CellReadField[] } : {}),
+    ...(q.rows !== undefined ? { rows: q.rows as number[] } : {}),
+  }
+  const res = session.findCells(ranges, text, Object.keys(opts).length ? opts : undefined)
+  return {
+    base,
+    ranges,
+    revision: revision ?? res.revision,
+    clock: res.clock,
+    truncated: res.truncated,
+    ...(res.cursor !== undefined ? { cursor: res.cursor } : {}),
+    ...(res.total !== undefined ? { total: res.total } : {}),
+    cells: res.cells,
+  }
+}
+
 /** Options for `openWorkbookSession`. */
 export interface OpenWorkbookSessionOptions extends WorkbookReadCommonOptions {
   /** Expected SHA-256 hex digest of `input`; mismatches throw `AgentError` (`STALE_BASE`). */
@@ -584,6 +690,10 @@ export interface WorkbookSessionApplyOptions {
 
 /** Options for `WorkbookSession.save`. */
 export interface WorkbookSessionSaveOptions {
+  /** Set false when exporting a copy. The session keeps its base, password and dirty state. */
+  commitState?: boolean
+  /** Persist serialized bytes before committing the saved state. A rejection leaves the session unchanged. */
+  persist?: (data: Uint8Array) => Promise<void>
   /** Set or change output password (`string`), remove encryption (`null`), or preserve input encryption (`undefined`). */
   savePassword?: string | null
   /** Agile encryption parameters when encrypting output. */
@@ -654,6 +764,8 @@ export interface WorkbookSession {
   readonly history: SessionHistory
   /** Inspects the current live workbook state. */
   inspect(options?: WorkbookSessionInspectOptions): WorkbookInspection
+  /** Find matching cells in the current revision, including unsaved edits. */
+  search(query: SearchWorkbookQuery): WorkbookSearchResult
   /** Reads a cell range from the current live workbook state. */
   readRange(options?: WorkbookSessionReadRangeOptions): WorkbookRangeRead
   /** Simulates a batch of patch operations without mutating the live session. */
@@ -1825,31 +1937,20 @@ export async function verifyWorkbookEditImpl(
   const beforePassword = (o.beforePassword ?? o.password) as string | undefined
   const afterPassword = afterPasswordOpt === null ? undefined : (afterPasswordOpt ?? (o.password as string | undefined))
 
-  const beforePkg = await openPackage(beforeBytes, {
-    password: beforePassword,
-    cryptoLimits: o.cryptoLimits as DecryptLimits | undefined,
-    skipIntegrityCheck: o.skipIntegrityCheck as boolean | undefined,
-  })
+  const beforeBase = sha256BytesHex(beforeBytes)
   const afterBase = sha256BytesHex(afterBytes)
+  const beforeEncrypted = isEncryptedWorkbook(beforeBytes)
   const afterEncrypted = isEncryptedWorkbook(afterBytes)
-
   const readOpts = {
     ...(o.locale !== undefined ? { locale: o.locale as string | Locale } : {}),
     ...(o.limits !== undefined ? { limits: o.limits as XlsxLimits } : {}),
   }
-  const beforeRead = await readXlsx(beforePkg.plainBytes, Object.keys(readOpts).length ? readOpts : undefined)
-
-  const sharedClock: Clock = (o.clock as Clock | undefined) ?? currentClock()
-  const beforeResult = compute(beforeRead.book, { clock: sharedClock, cached: beforeRead.cached })
-  const errorsBefore = collectErrorsFromResult(beforeResult, beforeRead.book)
-  const sheetsBefore = beforeRead.book.sheets.map((s) => s.name)
-
   const findings: WorkbookVerificationFinding[] = []
-  if (expectedBeforeBase !== undefined && expectedBeforeBase !== beforePkg.base) {
+  if (expectedBeforeBase !== undefined && expectedBeforeBase !== beforeBase) {
     findings.push({
       severity: 'error',
       code: 'BEFORE_BASE_MISMATCH',
-      message: `Before workbook hash mismatch: expected ${expectedBeforeBase}, got ${beforePkg.base}`,
+      message: `Before workbook hash mismatch: expected ${expectedBeforeBase}, got ${beforeBase}`,
     })
   }
   if (expectedAfterBase !== undefined && expectedAfterBase !== afterBase) {
@@ -1862,7 +1963,7 @@ export async function verifyWorkbookEditImpl(
 
   const expectAfterEncrypted =
     typeof afterPasswordOpt === 'string' ||
-    (afterPasswordOpt === undefined && beforePkg.encrypted && o.password !== undefined)
+    (afterPasswordOpt === undefined && beforeEncrypted)
   if (expectAfterEncrypted && !afterEncrypted) {
     findings.push({
       severity: 'error',
@@ -1871,50 +1972,55 @@ export async function verifyWorkbookEditImpl(
     })
   }
 
-  let afterPkg: OpenedPackage
-  let afterRead: Awaited<ReturnType<typeof readXlsx>>
-  let afterResult: ComputeResult
-  try {
-    afterPkg = await openPackage(afterBytes, {
-      password: afterPassword,
-      cryptoLimits: o.cryptoLimits as DecryptLimits | undefined,
-      skipIntegrityCheck: o.skipIntegrityCheck as boolean | undefined,
-    })
-    afterRead = await readXlsx(afterPkg.plainBytes, Object.keys(readOpts).length ? readOpts : undefined)
-    afterResult = compute(afterRead.book, { clock: sharedClock, cached: afterRead.cached })
-  } catch (err) {
-    findings.push({
-      severity: 'error',
-      code: 'AFTER_READ_FAILED',
-      message: err instanceof Error ? err.message : String(err),
-    })
+  const sharedClock: Clock = (o.clock as Clock | undefined) ?? currentClock()
+  async function readSide(bytes: Uint8Array, password: string | undefined, code: string) {
+    try {
+      const pkg = await openPackage(bytes, {
+        password,
+        cryptoLimits: o.cryptoLimits as DecryptLimits | undefined,
+        skipIntegrityCheck: o.skipIntegrityCheck as boolean | undefined,
+      })
+      const read = await readXlsx(pkg.plainBytes, Object.keys(readOpts).length ? readOpts : undefined)
+      const result = compute(read.book, { clock: sharedClock, cached: read.cached })
+      const errors = collectErrorsFromResult(result, read.book)
+      return { read, result, errors, sheets: read.book.sheets.map(sheet => sheet.name) }
+    } catch (error) {
+      findings.push({ severity: 'error', code, message: error instanceof Error ? error.message : String(error) })
+      return undefined
+    }
+  }
+
+  const beforeSide = await readSide(beforeBytes, beforePassword, 'BEFORE_READ_FAILED')
+  const afterSide = await readSide(afterBytes, afterPassword, 'AFTER_READ_FAILED')
+  if (!beforeSide || !afterSide) {
     return {
       ok: false,
-      beforeBase: beforePkg.base,
+      beforeBase,
       afterBase,
-      baseChanged: beforePkg.base !== afterBase,
-      beforeEncrypted: beforePkg.encrypted,
+      baseChanged: beforeBase !== afterBase,
+      beforeEncrypted,
       afterEncrypted,
-      sheetsBefore,
-      sheetsAfter: [],
+      sheetsBefore: beforeSide?.sheets ?? [],
+      sheetsAfter: afterSide?.sheets ?? [],
       addedSheets: [],
       removedSheets: [],
       changedCells: [],
       totalCellChanges: 0,
       truncated: false,
-      valuesHashBefore: beforeResult.hash,
-      valuesHashAfter: '',
-      errorsBefore,
-      errorsAfter: [],
+      valuesHashBefore: beforeSide?.result.hash ?? '',
+      valuesHashAfter: afterSide?.result.hash ?? '',
+      errorsBefore: beforeSide?.errors ?? [],
+      errorsAfter: afterSide?.errors ?? [],
       newErrors: [],
       resolvedErrors: [],
       cachedMismatches: [],
       findings,
-      issues: [],
+      issues: afterSide?.read.issues ?? [],
     }
   }
 
-  const errorsAfter = collectErrorsFromResult(afterResult, afterRead.book)
+  const { read: beforeRead, result: beforeResult, errors: errorsBefore, sheets: sheetsBefore } = beforeSide
+  const { read: afterRead, result: afterResult, errors: errorsAfter, sheets: sheetsAfter } = afterSide
   const { newErrors, resolvedErrors } = diffErrorSets(errorsBefore, errorsAfter)
 
   if (newErrors.length > 0) {
@@ -2000,7 +2106,6 @@ export async function verifyWorkbookEditImpl(
     })
   }
 
-  const sheetsAfter = afterRead.book.sheets.map((s) => s.name)
   const beforeKeySet = new Set(sheetsBefore.map(caseKey))
   const afterKeySet = new Set(sheetsAfter.map(caseKey))
   const addedSheets = sheetsAfter.filter((name) => !beforeKeySet.has(caseKey(name)))
@@ -2010,11 +2115,11 @@ export async function verifyWorkbookEditImpl(
 
   return {
     ok: findings.every((f) => f.severity !== 'error'),
-    beforeBase: beforePkg.base,
-    afterBase: afterPkg.base,
-    baseChanged: beforePkg.base !== afterPkg.base,
-    beforeEncrypted: beforePkg.encrypted,
-    afterEncrypted: afterPkg.encrypted,
+    beforeBase,
+    afterBase,
+    baseChanged: beforeBase !== afterBase,
+    beforeEncrypted,
+    afterEncrypted,
     sheetsBefore,
     sheetsAfter,
     addedSheets,
@@ -2129,6 +2234,11 @@ export async function openWorkbookSessionImpl(
         maxErrors,
         valuesHash: res.hash,
       })
+    },
+
+    search(query: SearchWorkbookQuery) {
+      ensureOpen()
+      return searchInSession(currentBase, inner, query, revision)
     },
 
     readRange(rangeOptions?: WorkbookSessionReadRangeOptions): WorkbookRangeRead {
@@ -2347,7 +2457,11 @@ export async function openWorkbookSessionImpl(
     async save(saveOptions?: WorkbookSessionSaveOptions): Promise<WorkbookSessionSaveResult> {
       ensureOpen()
       const so = saveOptions === undefined ? {} : object(saveOptions, 'options', 'session save options')
-      onlyOptions(so, 'options', ['savePassword', 'encryption', 'writeValues', 'prefixes', 'locale'])
+      onlyOptions(so, 'options', ['savePassword', 'encryption', 'writeValues', 'prefixes', 'locale', 'persist', 'commitState'])
+      if (so.commitState !== undefined) checkBoolean(so.commitState, 'options.commitState')
+      const commitState = so.commitState !== false
+      const persist = saveOptions?.persist
+      if (persist !== undefined && typeof persist !== 'function') throw new InputError('options.persist', 'expected a function')
       const savePassword = checkSavePasswordField(so.savePassword, 'options.savePassword')
       const encryption = checkEncryptionOptions(so.encryption, 'options.encryption')
       const writeValues = so.writeValues === undefined ? true : (checkBoolean(so.writeValues, 'options.writeValues'), so.writeValues as boolean)
@@ -2371,11 +2485,15 @@ export async function openWorkbookSessionImpl(
       const nextEncryption = encrypted ? inspectWorkbookEncryption(data, openCryptoLimits) : undefined
       ensureOpen()
       const beforeBase = currentBase
-      currentBase = afterBase
-      currentEncrypted = encrypted
-      currentPassword = outPassword
-      currentEncryption = nextEncryption
-      savedStateId = savedAtStateId
+      if (persist) await persist(data)
+      ensureOpen()
+      if (commitState) {
+        currentBase = afterBase
+        currentEncrypted = encrypted
+        currentPassword = outPassword
+        currentEncryption = nextEncryption
+        savedStateId = savedAtStateId
+      }
       return {
         data,
         beforeBase,

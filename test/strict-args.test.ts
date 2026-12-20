@@ -156,7 +156,7 @@ describe('the functions of the package take no options they do not', () => {
     ['xlcalc/xlsx/charts', xlsxCharts, { readXlsxCharts: 2, resolveChartData: 2 }],
     ['xlcalc/xlsx/drawingml', xlsxDrawingml, { readXlsxDrawingMarkup: 2 }],
     ['xlcalc/xlsx/crypto', xlsxCrypto, { isEncryptedWorkbook: 1, inspectWorkbookEncryption: 2, decryptWorkbook: 2, encryptWorkbook: 2, readEncryptedXlsx: 3, readEncryptedXlsb: 3 }],
-    ['xlcalc/agent', agent, { getWorkbookOperations: 0, getWorkbookPatchSchema: 1, inspectWorkbook: 2, readWorkbookRange: 2, createWorkbook: 1, previewWorkbookEdit: 3, editWorkbook: 3, verifyWorkbookEdit: 3, openWorkbookSession: 2 }],
+    ['xlcalc/agent', agent, { getWorkbookOperations: 0, getWorkbookPatchSchema: 1, inspectWorkbook: 2, searchWorkbook: 3, readWorkbookRange: 2, createWorkbook: 1, previewWorkbookEdit: 3, editWorkbook: 3, verifyWorkbookEdit: 3, openWorkbookSession: 2 }],
     ['xlcalc/csv', csv, { readCsv: 2, writeCsv: 2 }],
     ['xlcalc/locales', locales, { loadLocale: 1 }],
     ['xlcalc/worker', worker, { createCalcPool: 1 }],
@@ -169,7 +169,7 @@ describe('the functions of the package take no options they do not', () => {
   ]
 
   /** The functions of the print and chart entries that read or write a file, and refuse by a rejected promise. */
-  const FILE_CALLS = new Set(['readXlsWithConnections', 'readXlsxDrawings', 'readXlsxCharts', 'readXlsxDrawingMarkup', 'decryptWorkbook', 'encryptWorkbook', 'readEncryptedXlsx', 'readEncryptedXlsb', 'inspectWorkbook', 'readWorkbookRange', 'createWorkbook', 'previewWorkbookEdit', 'editWorkbook', 'verifyWorkbookEdit', 'openWorkbookSession'])
+  const FILE_CALLS = new Set(['readXlsWithConnections', 'readXlsxDrawings', 'readXlsxCharts', 'readXlsxDrawingMarkup', 'decryptWorkbook', 'encryptWorkbook', 'readEncryptedXlsx', 'readEncryptedXlsb', 'inspectWorkbook', 'searchWorkbook', 'readWorkbookRange', 'createWorkbook', 'previewWorkbookEdit', 'editWorkbook', 'verifyWorkbookEdit', 'openWorkbookSession'])
 
   for (const [entry, mod, table] of FUNCTIONS)
     it(`${entry}: each function by its parameters, refusing an options object past them`, async () => {
@@ -216,6 +216,7 @@ describe('the functions of the package take no options they do not', () => {
       const AGENT_SESSION: Record<string, number> = {
         inspect: 1,
         readRange: 1,
+        search: 1,
         preview: 2,
         apply: 2,
         undo: 0,

@@ -108,6 +108,7 @@ describe('bundle size', () => {
       // every input of the metafile, those tree shaking left without a byte too: the entry does not even import the module
       const { loaded } = await minified('export * from ' + lib(entry))
       expect(loaded.filter(isCrypto), entry).toEqual([])
+      expect(loaded.filter(file => /\/agent(?:-core|-hash|-ops)?\.(?:ts|js)$/.test(file)), entry).toEqual([])
       expect(loaded.filter((file) => /\/xlsx-crypto\.(?:ts|js)$/.test(file)), entry).toEqual([])
     }
   }, 60_000)

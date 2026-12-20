@@ -1233,6 +1233,14 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
         const before = raw.before === undefined ? undefined : checkString(raw.before, `${path}.before`)
         const srcSheet = requireSheet(session, srcName, i, opName)
         if (before !== undefined) requireSheet(session, before, i, opName)
+        // replaceCells discards held values when it installs a formula. Refuse before inserting a broken copy.
+        for (const [address, cell] of Object.entries(srcSheet.cells)) {
+          if (cell.held !== undefined) {
+            throw new AgentError('OPERATION_FAILED', `Cannot copy held value at ${srcName}!${address}`, {
+              operationIndex: i, operation: opName, refusalCode: 'held_value',
+            })
+          }
+        }
         const bookBefore = session.getBook()
         const srcSheetIdx = bookBefore.sheets.findIndex((s) => caseKey(s.name) === caseKey(srcSheet.name))
         const srcCopy = cloneJson(srcSheet)
@@ -1307,7 +1315,7 @@ export function executeWorkbookOperations(session: Session, rawOperations: unkno
 
         const cellReplaces: CellReplace[] = []
         for (const [addr, cell] of Object.entries(srcCopy.cells)) {
-          const { held: _held, ...cellCopy } = cell
+          const cellCopy = cell
           if (cellCopy.formula !== undefined && tablesModel) {
             const pos = parseCell(addr)
             const r = pos ? pos.row - 1 : 0

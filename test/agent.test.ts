@@ -1053,3 +1053,44 @@ describe('xlcalc/agent', () => {
     }
   })
 })
+
+it('reports an unreadable before and detects loss with a separate opening password', async () => {
+  const clean = await createWorkbook()
+  const bad = await verifyWorkbookEdit(Uint8Array.of(1, 2), clean.data)
+  expect(bad.ok).toBe(false)
+  expect(bad.findings[0]?.code).toBe('BEFORE_READ_FAILED')
+  const enc = await createWorkbook({ password: 'pass', encryption: FAST_CRYPTO })
+  expect((await verifyWorkbookEdit(enc.data, clean.data, { beforePassword: 'pass' })).ok).toBe(false)
+})
+
+it('only commits a saved revision when its destination accepts it', async () => {
+  const file = await createWorkbook({ sheets: [{ name: 'S', cells: { A1: { value: 'start' } } }] })
+  const s = await openWorkbookSession(file.data)
+  try {
+    s.apply([{ op: 'setCell', sheet: 'S', cell: 'B1', value: 'finish' }])
+    const copy = await s.save({ commitState: false })
+    expect(copy.base).not.toBe(file.base)
+    expect(s.base).toBe(file.base)
+    await expect(s.save({ persist: async () => { throw new Error('disk full') } })).rejects.toThrow('disk full')
+    expect(s.dirty).toBe(true)
+    expect(s.base).toBe(file.base)
+    const saved = await s.save({ persist: async bytes => { expect(nodeSha256(bytes)).toBe(copy.base) } })
+    expect(s.base).toBe(saved.base)
+    expect(s.dirty).toBe(false)
+    expect(s.search({ query: 'finish' }).cells[0]?.cell).toBe('B1')
+    const { searchWorkbook } = await import('../src/agent.js')
+    expect((await searchWorkbook(saved.data, { query: 'sta*', wildcards: true })).cells[0]?.cell).toBe('A1')
+  } finally { s.close() }
+})
+
+it('does not silently replace stored connection values with errors on copySheet', async () => {
+  const book = { sheets: [{ name: 'S', cells: { A1: { formula: 'CUBEVALUE("Sales","Amount")' } } }] }
+  const cached = { sheets: [{ name: 'S', cells: { A1: { value: 7 } } }] }
+  const file = await writeXlsx({ book, result: compute(book, { cached }) }, { values: 'require' })
+  const session = await openWorkbookSession(file.data)
+  try {
+    expect(() => session.apply([{ op: 'copySheet', sheet: 'S', name: 'Copy' }])).toThrow(/held value/)
+    expect(session.inspect().sheets.map(sheet => sheet.name)).toEqual(['S'])
+    expect(session.readRange({ sheet: 'S', range: 'A1' }).rows).toEqual([[7]])
+  } finally { session.close() }
+})

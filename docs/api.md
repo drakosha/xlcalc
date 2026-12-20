@@ -1213,6 +1213,14 @@ function readWorkbookRange(input: ArrayBuffer | Uint8Array<ArrayBufferLike>, opt
 
 Reads a bounded A1 range (or the sheet's used range) with calculated values, formulas, types, and resolved formatting.
 
+### <a id="xlcalcagent-searchworkbook"></a>`searchWorkbook`
+
+```ts
+function searchWorkbook(input: ArrayBuffer | Uint8Array<ArrayBufferLike>, query: SearchWorkbookQuery, options?: OpenWorkbookSessionOptions): Promise<WorkbookSearchResult>
+```
+
+Searches the workbook with Excel wildcard, case, and range filters.
+
 ### <a id="xlcalcagent-verifyworkbookedit"></a>`verifyWorkbookEdit`
 
 ```ts
@@ -6954,6 +6962,45 @@ interface ScanOptions {
 }
 ```
 
+### `SearchWorkbookQuery`
+
+Query and pagination options for [`searchWorkbook`](#xlcalcagent-searchworkbook).
+
+```ts
+interface SearchWorkbookQuery {
+  /** Text or wildcard pattern to search for. */
+  query: string
+  /** Sheet to restrict the search to. Ignored when `ranges` is given. */
+  sheet?: string
+  /** Range within `sheet` to search. Defaults to the sheet's used range. */
+  range?: string
+  /** Explicit ranges to search across one or more sheets. */
+  ranges?: RangeRef[]
+  /** What cell representation to search (`text`, `edit`, `formula`, or `value`). */
+  in?: 'text' | 'edit' | 'formula' | 'value'
+  /** Case-sensitive matching. */
+  caseSensitive?: boolean
+  /** Interpret Excel `*`, `?`, `~` wildcards. */
+  wildcards?: boolean
+  /** Match entire cell contents only. */
+  wholeCell?: boolean
+  /** Traverse cells column by column instead of row by row. */
+  byColumns?: boolean
+  /** Skip cells in hidden rows and columns. */
+  skipHidden?: boolean
+  /** Maximum number of matches to return (default 1000, max 10000). */
+  maxCells?: number
+  /** Continuation cursor from a previous page. */
+  cursor?: string
+  /** When true, count all matching cells even past `maxCells`. */
+  count?: boolean
+  /** Fields to include for each matching cell. */
+  fields?: CellReadField[]
+  /** Specific 1-based row numbers to include, ascending. */
+  rows?: number[]
+}
+```
+
 ### `SelectionLabels`
 
 The sides of a range whose cells label the others ([`Session.getNamesFromSelection`](#session)), as the boxes of Excel's Create
@@ -9343,6 +9390,31 @@ interface WorkbookReadCommonOptions {
 }
 ```
 
+### `WorkbookSearchResult`
+
+Result of searching cells in a workbook.
+
+```ts
+interface WorkbookSearchResult {
+  /** SHA-256 hex digest of the input bytes. */
+  base: string
+  /** Ranges searched. */
+  ranges: RangeRef[]
+  /** Session revision (always `0` for stateless searches). */
+  revision: number
+  /** Clock used for the calculation. */
+  clock: Clock
+  /** Whether more matches remain beyond this page. */
+  truncated: boolean
+  /** Continuation cursor when `truncated` is true. */
+  cursor?: string
+  /** Total matching cells when `count` was requested. */
+  total?: number
+  /** Matching cells in Find order. */
+  cells: ReadCell[]
+}
+```
+
 ### `WorkbookSession`
 
 Stateful workbook editing session built on `xlcalc/xlsx/keep` and [`Session`](#session), supporting atomic batches, undo/redo, and kept saves.
@@ -9363,6 +9435,8 @@ interface WorkbookSession {
   readonly history: SessionHistory
   /** Inspects the current live workbook state. */
   inspect(options?: WorkbookSessionInspectOptions): WorkbookInspection
+  /** Find matching cells in the current revision, including unsaved edits. */
+  search(query: SearchWorkbookQuery): WorkbookSearchResult
   /** Reads a cell range from the current live workbook state. */
   readRange(options?: WorkbookSessionReadRangeOptions): WorkbookRangeRead
   /** Simulates a batch of patch operations without mutating the live session. */
@@ -9442,6 +9516,10 @@ Options for [`WorkbookSession.save`](#workbooksession).
 
 ```ts
 interface WorkbookSessionSaveOptions {
+  /** Set false when exporting a copy. The session keeps its base, password and dirty state. */
+  commitState?: boolean
+  /** Persist serialized bytes before committing the saved state. A rejection leaves the session unchanged. */
+  persist?: (data: Uint8Array) => Promise<void>
   /** Set or change output password (`string`), remove encryption (`null`), or preserve input encryption (`undefined`). */
   savePassword?: string | null
   /** Agile encryption parameters when encrypting output. */

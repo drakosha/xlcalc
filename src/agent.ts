@@ -19,6 +19,8 @@ import {
   type InspectWorkbookOptions,
   type OpenWorkbookSessionOptions,
   type PreviewWorkbookEditOptions,
+  type SearchWorkbookQuery,
+  type WorkbookSearchResult,
   type ReadWorkbookRangeOptions,
   type VerifyWorkbookEditOptions,
   type WorkbookCachedMismatch,
@@ -70,6 +72,8 @@ export type {
   InspectWorkbookOptions,
   OpenWorkbookSessionOptions,
   PreviewWorkbookEditOptions,
+  SearchWorkbookQuery,
+  WorkbookSearchResult,
   ReadWorkbookRangeOptions,
   VerifyWorkbookEditOptions,
   WorkbookCachedMismatch,
@@ -132,6 +136,20 @@ export const readWorkbookRange = /* @__PURE__ */ strict(async function readWorkb
   options?: ReadWorkbookRangeOptions,
 ): Promise<WorkbookRangeRead> {
   return readWorkbookRangeImpl(input, options)
+})
+
+/** Searches the workbook with Excel wildcard, case, and range filters. */
+export const searchWorkbook = /* @__PURE__ */ strict(async function searchWorkbook(
+  input: Uint8Array | ArrayBuffer,
+  query: SearchWorkbookQuery,
+  options?: OpenWorkbookSessionOptions,
+): Promise<WorkbookSearchResult> {
+  const session = await openWorkbookSessionImpl(input, options)
+  try {
+    return session.search(query)
+  } finally {
+    session.close()
+  }
 })
 
 /** Creates a new valid `.xlsx` workbook from scratch with formula recalculation, cached values, optional encryption, and SHA-256 `base`. */
