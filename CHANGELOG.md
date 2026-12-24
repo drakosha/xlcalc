@@ -1,9 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.94.0 (2026-12-25)
 
 Added:
 
+- `xlcalc/agent` supports workbook inspection, range reads, cell search, creation, edit previews and verification. Sessions support undo, redo and saving. A base digest lets callers reject edits to a workbook that has changed since they read it.
 - `xlcalc/xlsx/crypto` reads and writes password-protected workbooks through the shared `@oxset/ooxml/crypto` (`^0.11.0`): `readEncryptedXlsx` and `readEncryptedXlsb` read a protected .xlsx, .xlsm or .xlsb file with its password, `decryptWorkbook` and `encryptWorkbook` work on the bytes of the package (Agile encryption, AES-256 and SHA-512 by default; Standard encryption read only), `isEncryptedWorkbook` and `inspectWorkbookEncryption` read the encryption without the password, and `CryptoError` with its types is re-exported. No other entry point imports it, so their bundles do not grow.
 
 Changed:
